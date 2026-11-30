@@ -102,9 +102,11 @@ func New(cfg config.VerificationConfig) *Verifier {
 		cfg.MITM.Action = "reject"
 	}
 	timeout := config.ParseDuration(cfg.Timeout, 8*time.Second)
-	cfg.Concurrency = config.ClampInt(cfg.Concurrency, 32, 1, 256)
+	// Verification is background work: keep the defaults quiet so a large
+	// candidate list cannot saturate the uplink that live proxy traffic uses.
+	cfg.Concurrency = config.ClampInt(cfg.Concurrency, 6, 1, 256)
 	cfg.Retries = config.ClampInt(cfg.Retries, 3, 1, 10)
-	cfg.RatePerMin = config.ClampInt(cfg.RatePerMin, 600, 1, 100000)
+	cfg.RatePerMin = config.ClampInt(cfg.RatePerMin, 240, 1, 100000)
 	cfg.MaxFailures = config.ClampInt(cfg.MaxFailures, 3, 1, 100)
 	if cfg.MinScore <= 0 || cfg.MinScore > 100 {
 		cfg.MinScore = 40

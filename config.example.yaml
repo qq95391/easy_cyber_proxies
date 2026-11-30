@@ -136,6 +136,8 @@ management:
   listen: 0.0.0.0:9091                               # 监听地址
   probe_target: http://cp.cloudflare.com/generate_204  # 健康检查目标
   password: ""                                       # WebUI 访问密码，为空则不需要密码
+  # probe_concurrency: 8                             # 健康探测并发（2-1024，默认 8，保持低调以免影响代理流量）
+  # probe_active_limit: 100                          # 活跃代理连接达到该值时暂停本轮健康探测，0 = 不限制
 
 # ───────────────────────────────────────────────────────────────
 # DNS 配置（用于节点域名解析，尤其是 VMess）
@@ -336,14 +338,27 @@ nodes:
 #     region_url: "http://ip-api.com/json/{ip}?fields=country,countryCode,query"
 #     region_disabled: false           # 设为 true 可关闭地域实测
 #     timeout: 8s
-#     concurrency: 32
+#     concurrency: 6
 #     retries: 3
 #     retry_interval: 200ms
-#     rate_limit_per_min: 600
+#     rate_limit_per_min: 240
 #     min_score: 40
 #     recheck_interval: 10m
 #     max_failures: 3
 #     no_proxy: ""                       # 特殊目标（逗号分隔）全程不走代理
+#
+#     # 后台降载：分批验证 + 活跃连接让路，避免抓取/验证抢占代理带宽。
+#     batch_size: 5                      # 每批同时发起的验证数量
+#     batch_interval: 200ms              # 两批之间的停顿
+#     active_connection_limit: 100       # 活跃连接达到该值时跳过本轮抓取/验证，0 = 不启用
+#
+#     # 已测节点黑名单：按 ip:port 去重，避免同一端点被反复抓取与验证。
+#     # 省略即用默认值；填 0s 表示该原因不拉黑（下一轮立即重测）。
+#     blacklist_timeout: 10m             # 连接超时
+#     blacklist_unreachable: 6h          # 不可达（默认 6h，避免频繁重启反复全测）
+#     blacklist_score: 1h                # 分数低于准入线
+#     blacklist_hard: 24h                # 不真实 / 疑似 MITM 等硬拒绝
+#     blacklist_persist: true            # 落盘保存（data/ext_tested.json），重启后仍生效
 #
 #     # 代理真实性：确认为真实转发代理，排除蜜罐 / 拦截页 / 普通 HTTP 服务。
 #     authenticity:

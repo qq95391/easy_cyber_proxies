@@ -129,6 +129,36 @@ func TestSubscriptionConfigWithoutRefresherPersistsWithoutPanic(t *testing.T) {
 	}
 }
 
+func TestSettingsProbeActiveLimitRoundTrip(t *testing.T) {
+	cfg, _ := loadProxySettingsFixture(t)
+	s, _ := newProxySessionTestServer(t, cfg)
+	body := fmt.Sprintf(`{"management":{"listen":%q,"password":"","probe_concurrency":16,"probe_active_limit":0}}`, cfg.Management.Listen)
+	if w := proxyAPIRequest(t, s, http.MethodPut, "/api/settings", body); w.Code != 200 {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+	// An explicit 0 must survive as "gate disabled" rather than reverting to the
+	// default threshold.
+	if got := cfg.ProbeActiveLimitOrDefault(); got != 0 {
+		t.Fatalf("probe_active_limit = %d, want 0", got)
+	}
+	w := proxyAPIRequest(t, s, http.MethodGet, "/api/settings", "")
+	var payload struct {
+		Management struct {
+			ProbeConcurrency int `json:"probe_concurrency"`
+			ProbeActiveLimit int `json:"probe_active_limit"`
+		} `json:"management"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode: %v (%s)", err, w.Body)
+	}
+	if payload.Management.ProbeActiveLimit != 0 || payload.Management.ProbeConcurrency != 16 {
+		t.Fatalf("settings response lost probe fields: %+v", payload.Management)
+	}
+	if w := proxyAPIRequest(t, s, http.MethodPut, "/api/settings", `{"management":{"probe_active_limit":-1}}`); w.Code != 400 {
+		t.Fatalf("negative probe_active_limit accepted: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestSubscriptionConfigSaveFailureDoesNotPublish(t *testing.T) {
 	cfg, path := loadProxySettingsFixture(t)
 	cfg.Subscriptions = []string{"https://old.invalid/sub"}

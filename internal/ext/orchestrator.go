@@ -26,6 +26,7 @@ import (
 
 	"easy_proxies/internal/config"
 	"easy_proxies/internal/logs"
+	"easy_proxies/internal/metrics"
 	"easy_proxies/internal/source"
 	"easy_proxies/internal/verify"
 )
@@ -51,6 +52,9 @@ type Status struct {
 	Verification    config.VerificationConfig `json:"verification"`
 	RecheckInterval string                    `json:"recheck_interval"`
 	CacheFile       string                    `json:"cache_file"`
+	// Blacklisted is the current number of endpoints kept out of verification by
+	// the tested-candidate blacklist.
+	Blacklisted int `json:"blacklisted"`
 }
 
 // runtimeParts is an immutable snapshot of the hot-swappable components.
@@ -86,12 +90,14 @@ type Orchestrator struct {
 	lastFetch   map[string]time.Time
 	lastSuccess map[string]time.Time
 	failStreak  map[string]int
-	// negCache suppresses re-dialing candidates that already failed, keyed by
-	// node identity, with a reason-specific TTL.
-	negCache map[string]negEntry
+	// blacklist suppresses re-dialing endpoints that already failed, keyed by
+	// ip:port with a reason-specific TTL, and persists across restarts.
+	blacklist *testedBlacklist
 	// rejects keeps a bounded ring of per-node rejection details for the API.
 	rejects []RejectRecord
 	running bool
+	// refreshTimer coalesces refreshes triggered by config saves.
+	refreshTimer *time.Timer
 
 	refreshMu sync.Mutex
 	ctx       context.Context
@@ -116,6 +122,10 @@ func New(cfg *config.Config) *Orchestrator {
 	}
 	ext := cfg.Extension
 	ext.Mapping.Presets = source.EnsureMappingPresets(ext.Mapping.Presets)
+	blacklistPath := ""
+	if ext.Verification.BlacklistPersistEnabled() {
+		blacklistPath = cfg.TestedBlacklistPath()
+	}
 	return &Orchestrator{
 		cfg:         cfg,
 		ext:         ext,
@@ -126,7 +136,7 @@ func New(cfg *config.Config) *Orchestrator {
 		lastFetch:   make(map[string]time.Time),
 		lastSuccess: make(map[string]time.Time),
 		failStreak:  make(map[string]int),
-		negCache:    make(map[string]negEntry),
+		blacklist:   newTestedBlacklist(blacklistPath),
 	}
 }
 
@@ -203,7 +213,11 @@ func (o *Orchestrator) Stop() {
 	o.mu.RLock()
 	cancel := o.cancel
 	running := o.running
+	timer := o.refreshTimer
 	o.mu.RUnlock()
+	if timer != nil {
+		timer.Stop()
+	}
 	if !running || cancel == nil {
 		return
 	}
@@ -278,22 +292,65 @@ func retryBackoff(streak int) time.Duration {
 	return d
 }
 
-// RefreshNow forces a full collection, verification and publication.
+// RefreshNow forces a full collection, verification and publication. An
+// operator-triggered refresh is explicit, so it bypasses the load gate.
 func (o *Orchestrator) RefreshNow(ctx context.Context) (int, error) {
-	nodes, err := o.refresh(ctx, nil)
+	nodes, err := o.refreshInternal(ctx, nil, true)
 	return len(nodes), err
 }
 
 func (o *Orchestrator) refresh(ctx context.Context, filter func(source.Provider) bool) ([]config.NodeConfig, error) {
+	return o.refreshInternal(ctx, filter, false)
+}
+
+// overloaded reports whether background work must yield to live traffic. The
+// threshold is 0 by default semantics when disabled.
+func (o *Orchestrator) overloaded(ext config.ExtensionConfig) bool {
+	limit := ext.Verification.ActiveConnectionLimitOrDefault()
+	if limit <= 0 {
+		return false
+	}
+	return metrics.ActiveConnections() >= int64(limit)
+}
+
+// deferForLoad logs and keeps the currently admitted set untouched.
+func (o *Orchestrator) deferForLoad(reason string, limit int) ([]config.NodeConfig, error) {
+	o.mu.RLock()
+	admitted := append([]config.NodeConfig(nil), o.admitted...)
+	o.mu.RUnlock()
+	log.Printf("[extension] %s deferred: %d active connections (limit %d)", reason, metrics.ActiveConnections(), limit)
+	return admitted, nil
+}
+
+func (o *Orchestrator) refreshInternal(ctx context.Context, filter func(source.Provider) bool, force bool) ([]config.NodeConfig, error) {
 	o.refreshMu.Lock()
 	defer o.refreshMu.Unlock()
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	p := o.parts()
-	concurrency := config.ClampInt(p.ext.FreePool.Concurrency, 4, 1, 32)
+	if !force && o.overloaded(p.ext) {
+		return o.deferForLoad("refresh", p.ext.Verification.ActiveConnectionLimitOrDefault())
+	}
+	// Provider fetch concurrency: honour the smallest positive bound the operator
+	// configured for either source family, defaulting to a deliberately quiet 2.
+	concurrency := providerFetchConcurrency(p.ext)
 	collection := p.registry.Collect(ctx, concurrency, filter)
-	admitted, reasons := o.verifyAndFilter(ctx, collection.Nodes, p.verifier, p.ext)
+	if !hasFreshCollection(collection.Outcomes) && !force {
+		// Nothing was due (or every provider failed): the merged set is the
+		// previous snapshot. Re-verifying it on every scheduler tick is pure
+		// background load, so keep the admitted set untouched.
+		for _, out := range collection.Outcomes {
+			if out.Error != "" {
+				log.Printf("[extension] refresh skipped: provider %s failed: %s", out.Provider, logs.SanitizeError(out.Error))
+			}
+		}
+		o.mu.RLock()
+		admitted := append([]config.NodeConfig(nil), o.admitted...)
+		o.mu.RUnlock()
+		return admitted, nil
+	}
+	admitted, reasons := o.verifyAndFilter(ctx, collection.Nodes, p.verifier, p.ext, true)
 	o.logRefreshSummary(collection, admitted, reasons)
 	if err := o.saveCache(admitted); err != nil {
 		log.Printf("[extension] cache write: %v", err)
@@ -320,10 +377,11 @@ func (o *Orchestrator) refresh(ctx context.Context, filter func(source.Provider)
 			o.failStreak[out.Provider]++
 		}
 	}
-	o.pruneNegCacheLocked(attempt)
 	o.lastError = ""
 	runtime := o.runtime
 	o.mu.Unlock()
+
+	o.persistBlacklist()
 
 	if runtime != nil && len(admitted) > 0 {
 		if err := o.applyToRuntime(runtime, admitted); err != nil {
@@ -336,53 +394,92 @@ func (o *Orchestrator) refresh(ctx context.Context, filter func(source.Provider)
 	return admitted, nil
 }
 
-func (o *Orchestrator) recheck(ctx context.Context) {
+// providerFetchConcurrency keeps the source collection quiet: the smallest
+// positive concurrency configured for space-mapping or free-pool sources wins,
+// and an unconfigured extension defaults to 2 concurrent provider requests.
+func providerFetchConcurrency(ext config.ExtensionConfig) int {
+	candidates := []int{ext.Mapping.Concurrency, ext.FreePool.Concurrency}
+	chosen := 0
+	for _, value := range candidates {
+		if value <= 0 {
+			continue
+		}
+		if chosen == 0 || value < chosen {
+			chosen = value
+		}
+	}
+	if chosen == 0 {
+		chosen = 2
+	}
+	return config.ClampInt(chosen, 2, 1, 8)
+}
+
+// hasFreshCollection reports whether at least one provider fetched in this
+// round. Cached provider results are only merged for publication, not for a new
+// verification pass.
+func hasFreshCollection(outcomes []source.Outcome) bool {
+	for _, out := range outcomes {
+		if !out.Skipped && out.Error == "" && out.FetchedAt != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// persistBlacklist flushes the tested-candidate blacklist. Failure is not fatal:
+// routing keeps working with the in-memory set.
+func (o *Orchestrator) persistBlacklist() {
+	if o.blacklist == nil {
+		return
+	}
+	if err := o.blacklist.save(); err != nil {
+		log.Printf("[extension] tested blacklist write: %v", err)
+	}
+}
+
+// recheck re-verifies the admitted set. It reports false when the round was
+// deferred by the live-connection gate so the scheduler retries soon.
+func (o *Orchestrator) recheck(ctx context.Context) bool {
 	o.refreshMu.Lock()
 	defer o.refreshMu.Unlock()
 	p := o.parts()
+	if o.overloaded(p.ext) {
+		log.Printf("[extension] recheck deferred: %d active connections (limit %d)", metrics.ActiveConnections(), p.ext.Verification.ActiveConnectionLimitOrDefault())
+		return false
+	}
 	o.mu.RLock()
 	nodes := append([]config.NodeConfig(nil), o.admitted...)
 	runtime := o.runtime
 	o.mu.RUnlock()
 	if len(nodes) == 0 {
-		return
+		return true
 	}
-	admitted, _ := o.verifyAndFilter(ctx, nodes, p.verifier, p.ext)
+	admitted, _ := o.verifyAndFilter(ctx, nodes, p.verifier, p.ext, false)
 	_ = o.saveCache(admitted)
 	o.mu.Lock()
 	o.admitted = append([]config.NodeConfig(nil), admitted...)
 	o.mu.Unlock()
+	o.persistBlacklist()
 	if runtime != nil && len(admitted) > 0 {
 		if err := o.applyToRuntime(runtime, admitted); err != nil {
 			log.Printf("[extension] recheck publish: %v", err)
 		}
 	}
+	return true
 }
 
-func (o *Orchestrator) verifyAndFilter(ctx context.Context, nodes []config.NodeConfig, ver *verify.Verifier, ext config.ExtensionConfig) ([]config.NodeConfig, map[string]int) {
+func (o *Orchestrator) verifyAndFilter(ctx context.Context, nodes []config.NodeConfig, ver *verify.Verifier, ext config.ExtensionConfig, reuse bool) ([]config.NodeConfig, map[string]int) {
 	reasons := make(map[string]int)
 	if !ext.Verification.Enabled {
 		return append([]config.NodeConfig(nil), nodes...), reasons
 	}
-	// Negative cache: a candidate that just timed out or was rejected is not
-	// re-dialed until its TTL expires. This is what stops one bad candidate
-	// from generating a fresh leak on every refresh round.
 	now := time.Now()
-	pending := make([]config.NodeConfig, 0, len(nodes))
-	o.mu.Lock()
-	for _, n := range nodes {
-		key := n.NodeKey()
-		if entry, ok := o.negCache[key]; ok {
-			if now.Before(entry.until) {
-				reasons["cached_"+entry.reason]++
-				continue
-			}
-			delete(o.negCache, key)
-		}
-		pending = append(pending, n)
-	}
-	o.mu.Unlock()
-	nodes = pending
+	minScore := ver.MinScore()
+	maxFailures := ver.MaxFailures()
+	authCfg := ext.Verification.Authenticity
+	mitmCfg := ext.Verification.MITM
+	groups, admitted, reasons := o.planVerification(nodes, ext, ver, reuse, now)
+
 	portMap := map[string]uint16{}
 	o.mu.RLock()
 	runtime := o.runtime
@@ -391,77 +488,188 @@ func (o *Orchestrator) verifyAndFilter(ctx context.Context, nodes []config.NodeC
 		portMap = runtime.CurrentPortMap()
 	}
 	concurrency := ver.Config().Concurrency
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	batchSize, batchInterval := ext.Verification.VerificationBatch()
 	type job struct {
-		node config.NodeConfig
-		res  verify.Result
+		group *nodeGroup
+		res   verify.Result
 	}
-	jobs := make(chan job, len(nodes))
-	sem := make(chan struct{}, concurrency)
-	var wg sync.WaitGroup
-	for _, n := range nodes {
-		wg.Add(1)
-		go func(n config.NodeConfig) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			jobs <- job{node: n, res: ver.VerifyNode(ctx, n, o.localURLFor(n, portMap))}
-		}(n)
+	jobs := make(chan job, len(groups))
+	// Verify in small batches with a pause between them. Starting every dial at
+	// once saturates the uplink and makes live proxy traffic jittery.
+	for start := 0; start < len(groups); start += batchSize {
+		end := start + batchSize
+		if end > len(groups) {
+			end = len(groups)
+		}
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+		for _, g := range groups[start:end] {
+			wg.Add(1)
+			go func(g *nodeGroup) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				jobs <- job{group: g, res: ver.VerifyNode(ctx, g.nodes[0], o.localURLFor(g.nodes[0], portMap))}
+			}(g)
+		}
+		wg.Wait()
+		if ctx.Err() != nil || end >= len(groups) || batchInterval <= 0 {
+			continue
+		}
+		timer := time.NewTimer(batchInterval)
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
 	}
-	wg.Wait()
 	close(jobs)
 
-	minScore := ver.MinScore()
-	maxFailures := ver.MaxFailures()
-	authCfg := ext.Verification.Authenticity
-	mitmCfg := ext.Verification.MITM
-	admitted := make([]config.NodeConfig, 0, len(nodes))
+	blacklist := o.blacklistStore()
 	for j := range jobs {
-		key := j.node.NodeKey()
-		pass := j.res.Skipped != "" || (j.res.Reachable && j.res.Score >= minScore)
-		// Hard gate: candidates that are not real forwarding proxies or that
-		// show malicious-MITM signals are not admitted (unless action=mark).
-		if j.res.Checks["genuine"] && !j.res.Genuine && actionRejects(authCfg.Action) {
-			pass = false
-		}
-		if j.res.MITMSuspected && actionRejects(mitmCfg.Action) {
-			pass = false
-		}
+		pass := verdictPass(j.res, minScore, authCfg, mitmCfg)
 		reason := ""
 		if !pass {
 			reason = classifyRejection(j.res, minScore, authCfg, mitmCfg)
-			reasons[reason]++
-			// Per-node detail stays DEBUG for the shared buffer; a dedicated
-			// ring keeps it queryable through /api/ext/rejects at any log level.
-			logs.Default().Add(logs.Entry{
-				Level: logs.LevelDebug, Category: "verify", Source: nodeSourceShort(j.node),
-				Message: fmt.Sprintf("rejected %s reason=%s", safeNodeName(j.node), reason),
-				Fields: map[string]any{
-					"reason": reason, "score": j.res.Score, "min_score": minScore,
-					"reachable": j.res.Reachable, "mitm": j.res.MITMSuspected, "genuine": j.res.Genuine,
-				},
-			})
 		}
-		o.mu.Lock()
-		o.results[key] = j.res
-		if pass {
-			o.failures[key] = 0
-			delete(o.negCache, key)
-			admitted = append(admitted, j.node)
-		} else {
-			o.failures[key]++
-			if o.failures[key] >= maxFailures {
-				delete(o.results, key)
+		// The endpoint verdict applies to every URI that resolved to it.
+		for _, n := range j.group.nodes {
+			key := n.NodeKey()
+			o.mu.Lock()
+			o.results[key] = j.res
+			if pass {
+				o.failures[key] = 0
+				admitted = append(admitted, n)
+			} else {
+				o.failures[key]++
+				if o.failures[key] >= maxFailures {
+					delete(o.results, key)
+				}
+				o.appendRejectLocked(RejectRecord{
+					At: time.Now().UTC().Format(time.RFC3339), Node: safeNodeName(n),
+					Reason: reason, Score: j.res.Score, MinScore: minScore,
+					Reachable: j.res.Reachable, Error: logs.SanitizeError(j.res.Error),
+				})
 			}
-			o.negCache[key] = negEntry{until: time.Now().Add(negativeCacheTTL(reason)), reason: reason}
-			o.appendRejectLocked(RejectRecord{
-				At: time.Now().UTC().Format(time.RFC3339), Node: safeNodeName(j.node),
-				Reason: reason, Score: j.res.Score, MinScore: minScore,
-				Reachable: j.res.Reachable, Error: logs.SanitizeError(j.res.Error),
-			})
+			o.mu.Unlock()
+			if !pass {
+				reasons[reason]++
+				// Per-node detail stays DEBUG for the shared buffer; a dedicated
+				// ring keeps it queryable through /api/ext/rejects at any log level.
+				logs.Default().Add(logs.Entry{
+					Level: logs.LevelDebug, Category: "verify", Source: nodeSourceShort(n),
+					Message: fmt.Sprintf("rejected %s reason=%s", safeNodeName(n), reason),
+					Fields: map[string]any{
+						"reason": reason, "score": j.res.Score, "min_score": minScore,
+						"reachable": j.res.Reachable, "mitm": j.res.MITMSuspected, "genuine": j.res.Genuine,
+					},
+				})
+			}
 		}
-		o.mu.Unlock()
+		if pass {
+			blacklist.clear(j.group.key)
+		} else {
+			blacklist.put(j.group.key, reason, ext.Verification.BlacklistTTL(reason), now)
+		}
 	}
 	return admitted, reasons
+}
+
+// planVerification applies dedupe, the tested blacklist and the recheck window.
+// It returns the endpoints that still need a dial, the candidates whose recent
+// verdict is still valid, and per-reason counters for the refresh summary.
+func (o *Orchestrator) planVerification(nodes []config.NodeConfig, ext config.ExtensionConfig, ver *verify.Verifier, reuse bool, now time.Time) ([]*nodeGroup, []config.NodeConfig, map[string]int) {
+	reasons := make(map[string]int)
+	minScore := ver.MinScore()
+	authCfg := ext.Verification.Authenticity
+	mitmCfg := ext.Verification.MITM
+	// A verdict younger than the recheck interval is still valid. Re-fetching a
+	// source must not re-dial every node it already returned; the periodic
+	// recheck owns re-verification, so a refresh round only dials new or stale
+	// candidates. Recheck itself always re-verifies.
+	reuseWindow := time.Duration(0)
+	if reuse {
+		reuseWindow = config.ParseDuration(ext.Verification.RecheckInterval, 10*time.Minute)
+	}
+	// One verification per endpoint: mapping providers frequently return the same
+	// ip:port under different names or protocols, and re-dialing it wastes the
+	// uplink. Every URI in a group inherits the representative's verdict, so the
+	// admitted set stays the same while the dial count drops.
+	groups, duplicates := groupCandidates(nodes)
+	if duplicates > 0 {
+		reasons["duplicate_endpoint"] += duplicates
+	}
+	blacklist := o.blacklistStore()
+	admitted := make([]config.NodeConfig, 0, len(nodes))
+	pending := groups[:0]
+	for _, g := range groups {
+		if entry, ok := blacklist.blocked(g.key, now); ok {
+			reasons["cached_"+entry.Reason] += len(g.nodes)
+			continue
+		}
+		if pass, reason, ok := o.reuseVerdict(g.nodes[0], reuseWindow, now, minScore, authCfg, mitmCfg); ok {
+			if pass {
+				admitted = append(admitted, g.nodes...)
+			} else {
+				reasons[reason] += len(g.nodes)
+			}
+			continue
+		}
+		pending = append(pending, g)
+	}
+	return pending, admitted, reasons
+}
+
+// verdictPass is the single admission rule shared by fresh and reused verdicts.
+func verdictPass(res verify.Result, minScore int, authCfg config.AuthenticityConfig, mitmCfg config.MITMConfig) bool {
+	if res.Skipped != "" {
+		return true
+	}
+	pass := res.Reachable && res.Score >= minScore
+	// Hard gate: candidates that are not real forwarding proxies or that show
+	// malicious-MITM signals are not admitted (unless action=mark).
+	if res.Checks["genuine"] && !res.Genuine && actionRejects(authCfg.Action) {
+		pass = false
+	}
+	if res.MITMSuspected && actionRejects(mitmCfg.Action) {
+		pass = false
+	}
+	return pass
+}
+
+// reuseVerdict returns a still-valid verdict for the candidate's endpoint.
+func (o *Orchestrator) reuseVerdict(node config.NodeConfig, window time.Duration, now time.Time, minScore int, authCfg config.AuthenticityConfig, mitmCfg config.MITMConfig) (pass bool, reason string, ok bool) {
+	if window <= 0 {
+		return false, "", false
+	}
+	o.mu.RLock()
+	res, found := o.results[node.NodeKey()]
+	o.mu.RUnlock()
+	if !found || res.CheckedAt == "" {
+		return false, "", false
+	}
+	checked, err := time.Parse(time.RFC3339, res.CheckedAt)
+	if err != nil || checked.After(now) || now.Sub(checked) > window {
+		return false, "", false
+	}
+	if verdictPass(res, minScore, authCfg, mitmCfg) {
+		return true, "", true
+	}
+	return false, classifyRejection(res, minScore, authCfg, mitmCfg), true
+}
+
+// blacklistStore returns the tested-candidate blacklist, creating an in-memory
+// instance for orchestrators built without New (tests, zero-value use).
+func (o *Orchestrator) blacklistStore() *testedBlacklist {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.blacklist == nil {
+		o.blacklist = newTestedBlacklist("")
+	}
+	return o.blacklist
 }
 
 func classifyRejection(res verify.Result, minScore int, authCfg config.AuthenticityConfig, mitmCfg config.MITMConfig) string {
@@ -759,6 +967,9 @@ func (o *Orchestrator) Status() Status {
 		status.LastRefresh = o.lastRefresh.Format(time.RFC3339)
 	}
 	status.LastError = o.lastError
+	if o.blacklist != nil {
+		status.Blacklisted = o.blacklist.size(time.Now())
+	}
 	return status
 }
 
@@ -811,16 +1022,34 @@ func (o *Orchestrator) ApplyConfig(next config.ExtensionConfig) error {
 	// Keep the attempt/backoff state: clearing it made every saved setting
 	// trigger a full refetch of all sources on the next scheduler tick.
 	o.mu.Unlock()
+	if o.blacklist != nil {
+		path := ""
+		if next.Verification.BlacklistPersistEnabled() && o.cfg != nil {
+			path = o.cfg.TestedBlacklistPath()
+		}
+		o.blacklist.setPath(path)
+	}
 	log.Printf("[extension] configuration saved; sources rebuilt")
+	o.scheduleRefresh()
+	return nil
+}
 
-	go func() {
+// scheduleRefresh coalesces config-change refreshes. Saving several settings in
+// a row must not start several full collection rounds back to back, and the
+// deferred round remains subject to the live-connection gate.
+func (o *Orchestrator) scheduleRefresh() {
+	o.mu.Lock()
+	if o.refreshTimer != nil {
+		o.refreshTimer.Stop()
+	}
+	o.refreshTimer = time.AfterFunc(30*time.Second, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		if _, err := o.RefreshNow(ctx); err != nil {
+		if _, err := o.refresh(ctx, nil); err != nil {
 			log.Printf("[extension] refresh after config change: %v", err)
 		}
-	}()
-	return nil
+	})
+	o.mu.Unlock()
 }
 
 // Sources returns a unified view of every node source for the source-health

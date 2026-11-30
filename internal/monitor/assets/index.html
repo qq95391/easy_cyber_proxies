@@ -502,6 +502,31 @@
     .ext-chip.warn { border-color:var(--warning); color:var(--warning); background:var(--warning-bg); }
     .ext-chip.err { border-color:var(--error); color:var(--error); background:var(--error-bg); }
     .ext-chip.info { border-color:var(--primary); color:var(--primary); }
+    /* Pool node subset: 分池节点勾选器（替代手输 tag 的文本框）。 */
+    .pool-nodes-trigger { display:flex; align-items:center; justify-content:space-between; gap:10px; text-align:left; cursor:pointer; }
+    .pool-nodes-trigger:hover { border-color:var(--primary); }
+    .pool-nodes-value { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .pool-nodes-action { flex:none; font-size:11px; color:var(--primary); }
+    .pool-node-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+    .pool-node-chips:empty { display:none; }
+    .pool-node-chip { display:inline-flex; align-items:center; gap:5px; max-width:220px; padding:2px 8px; border-radius:999px; border:1px solid var(--border); background:var(--bg-input); color:var(--text-main); font-size:11px; }
+    .pool-node-chip > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .pool-node-chip button { border:0; background:transparent; color:var(--text-muted); font-size:13px; line-height:1; padding:0; cursor:pointer; }
+    .pool-node-chip button:hover { color:var(--error); }
+    .pool-node-chip.unmatched { border-color:var(--warning); color:var(--warning); background:var(--warning-bg); }
+    .modal.modal-picker { width:min(760px,calc(100vw - 32px)); }
+    .pool-picker-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+    .pool-picker-toolbar .search-field { flex:1 1 200px; max-width:none; }
+    .pool-picker-list { border:1px solid var(--border); border-radius:8px; overflow:auto; max-height:46vh; }
+    .pool-picker-row { display:flex; align-items:center; gap:10px; padding:8px 12px; border-bottom:1px solid var(--border); cursor:pointer; }
+    .pool-picker-row:last-child { border-bottom:none; }
+    .pool-picker-row:hover { background:var(--bg-hover); }
+    .pool-picker-row input[type="checkbox"] { flex:none; width:15px; height:15px; margin:0; cursor:pointer; }
+    .pool-picker-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:2px; }
+    .pool-picker-name { color:var(--text-main); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .pool-picker-meta { font-family:var(--font-mono); font-size:10px; color:var(--text-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .pool-picker-group { padding:7px 12px; background:var(--bg-hover); color:var(--text-muted); font-size:10px; letter-spacing:.04em; }
+    .pool-picker-empty { padding:18px 12px; text-align:center; color:var(--text-muted); font-size:12px; line-height:1.7; }
     .ext-row { cursor:pointer; }
     .ext-row:hover { background:var(--bg-hover); }
     .ext-detail-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; }
@@ -830,6 +855,8 @@
       <section id="accountsTab" class="tab-content" aria-labelledby="accountsPageHeading">
         <div class="page-heading"><div><div class="eyebrow">ACCOUNTS & POOLS</div><h1 id="accountsPageHeading">独立账号与分池。</h1><p>每个用户独立凭据，一用户单池；变更即时生效，无需重载，不影响在途连接。</p></div><button type="button" class="btn" onclick="loadAccounts()"><svg fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#i-refresh"/></svg> 刷新</button></div>
 
+        <div class="notice error-banner" id="accountsRoutingBanner" role="status" hidden></div>
+
         <div class="panel" style="margin-bottom:16px">
           <div class="panel-header">
             <div><div class="panel-title">分池定义</div><p class="form-help" style="margin-top:5px">点击「编辑」可改节点子集、回落与启停，无需删除重建；变更即时生效。</p></div>
@@ -838,7 +865,7 @@
           <div style="padding:16px 20px">
             <div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:16px">
               <div class="form-group"><label for="accountPoolName">分池名</label><input type="text" id="accountPoolName" class="setting-input" placeholder="字母 / 数字 / _ -" /></div>
-              <div class="form-group"><label for="accountPoolNodes">节点子集</label><input type="text" id="accountPoolNodes" class="setting-input" placeholder="节点 tag，逗号分隔；留空 = 全部节点" /></div>
+              <div class="form-group"><label for="accountPoolNodesBtn">节点子集</label><button type="button" class="setting-input pool-nodes-trigger" id="accountPoolNodesBtn" aria-haspopup="dialog" onclick="openPoolNodePicker()"><span class="pool-nodes-value" id="accountPoolNodesSummary">未选择 · 使用全部节点</span><span class="pool-nodes-action">选择节点</span></button><div class="pool-node-chips" id="accountPoolNodesChips"></div></div>
               <div class="form-group"><label for="accountPoolFallback">池内全不可用兜底</label><select id="accountPoolFallback" class="setting-input"><option value="none">不回落</option><option value="default_pool">回落默认池</option><option value="direct">直连</option></select></div>
               <div class="form-group"><label for="accountPoolNote">备注</label><input type="text" id="accountPoolNote" class="setting-input" placeholder="可空" /></div>
               <div class="checkbox-row"><input type="checkbox" id="accountPoolEnabled" checked /><label for="accountPoolEnabled">启用该分池</label></div>
@@ -1146,9 +1173,10 @@
               <div style="padding: 16px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px;">
                 <div class="form-group"><label for="settingMgmtListen">监听地址</label><input type="text" id="settingMgmtListen" class="setting-input" placeholder="0.0.0.0:8080" /></div>
                 <div class="form-group"><label for="settingMgmtPassword">访问密码</label><input type="password" id="settingMgmtPassword" class="setting-input" /></div>
-                <div class="form-group"><label for="settingProbeConcurrency">探测并发数</label><input type="number" id="settingProbeConcurrency" class="setting-input" min="1" max="1024" placeholder="32" /></div>
+                <div class="form-group"><label for="settingProbeConcurrency">探测并发数</label><input type="number" id="settingProbeConcurrency" class="setting-input" min="2" max="1024" placeholder="8" /></div>
+                <div class="form-group"><label for="settingProbeActiveLimit">后台让路阈值</label><input type="number" id="settingProbeActiveLimit" class="setting-input" min="0" placeholder="100" /></div>
               </div>
-              <div style="font-size: 11px; color: var(--text-muted); padding: 0 16px 12px;">探测并发数：初始/周期健康检查与批量探测的并发线程数（8-1024，默认 32），节点数多时调高可加快探测，修改后需重载核心生效</div>
+              <div style="font-size: 11px; color: var(--text-muted); padding: 0 16px 12px;">探测并发数：初始/周期健康检查与批量探测的并发线程数（2-1024，默认 8），节点数多时调高可加快探测；后台让路阈值：活跃代理连接数达到该值时暂停本轮健康探测，回落后再继续，0 = 不限制。修改后需重载核心生效</div>
             </div>
 
             <div class="panel" style="margin-bottom: 16px;">
@@ -1396,6 +1424,28 @@
     </div>
   </div>
 
+  <!-- Pool node picker: 分池的节点子集改成勾选，不再手输 tag -->
+  <div class="modal-overlay" id="poolNodePickerOverlay">
+    <div class="modal modal-picker" role="dialog" aria-modal="true" aria-labelledby="poolNodePickerTitle">
+      <div class="modal-header" id="poolNodePickerTitle">选择分池节点</div>
+      <div class="modal-body">
+        <div class="pool-picker-toolbar">
+          <label class="search-field"><span class="sr-only">搜索节点</span><svg fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#i-search"/></svg><input type="search" id="poolNodeSearch" class="setting-input" placeholder="搜索名称、tag 或区域" oninput="renderPoolNodePicker()" /></label>
+          <button type="button" class="btn btn-sm" onclick="poolPickerBulk('matches')" title="把当前搜索结果全部加入选择">全选结果</button>
+          <button type="button" class="btn btn-sm" onclick="poolPickerBulk('healthy')" title="将选择替换为当前全部健康节点">仅选健康</button>
+          <button type="button" class="btn btn-sm" onclick="poolPickerBulk('clear')">清空</button>
+        </div>
+        <div class="form-help">勾选的节点才可被该分池的用户选中；不选表示使用全部节点。列表仅渲染前 200 个匹配项，可用搜索缩小范围。</div>
+        <div class="pool-picker-list" id="poolNodePickerList"></div>
+        <div class="form-help" id="poolPickerStatus"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" onclick="closePoolNodePicker()">取消</button>
+        <button type="button" class="btn btn-primary" onclick="confirmPoolNodePicker()">确定</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Node detail: reuses the upstream modal theme, no drawer CSS needed -->
   <div class="modal-overlay" id="extNodeModalOverlay">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="extNodeModalTitle" style="max-width: 760px;">
@@ -1596,6 +1646,7 @@
         if (document.getElementById('nodeModalOverlay').classList.contains('show')) closeModal('nodeModalOverlay');
         if (document.getElementById('extNodeModalOverlay').classList.contains('show')) closeModal('extNodeModalOverlay');
         if (document.getElementById('nodeImportOverlay').classList.contains('show')) closeModal('nodeImportOverlay');
+        if (document.getElementById('poolNodePickerOverlay').classList.contains('show')) closePoolNodePicker();
         if (document.body.classList.contains('nav-open')) { toggleSidebar(false); document.getElementById('mobileMenuBtn').focus(); }
       }
       if (e.key !== 'Tab') return;
@@ -1763,8 +1814,7 @@
     }
 
     let accountsCache = {users:[], pools:[]};
-    let editingPool = null, editingUser = null;
-    async function accountRequest(method, path, body) {
+    let editingPool = null, editingUser = null;    async function accountRequest(method, path, body) {
       const options = {method};
       if (body !== undefined) {
         options.headers = {'Content-Type':'application/json'};
@@ -1797,9 +1847,20 @@
     }
     async function loadAccounts() {
       if (!authReady || document.hidden) return;
+      await ensureNodeCacheForPools();
       try {
         const data = await requestJSON('/api/accounts');
         accountsCache = {users: data.users || [], pools: data.pools || []};
+        const routingBanner = document.getElementById('accountsRoutingBanner');
+        if (routingBanner) {
+          const state = data.pool_routing || {};
+          if (state.active === false) {
+            routingBanner.textContent = state.reason || '账号认证与分池当前不生效，请检查主入口配置。';
+            routingBanner.hidden = false;
+          } else {
+            routingBanner.hidden = true;
+          }
+        }
         const select = document.getElementById('accountUserPool');
         if (select) {
           const previous = select.value;
@@ -1824,9 +1885,11 @@
           for (const pool of accountsCache.pools) {
             const row = document.createElement('tr');
             accountCell(row, pool.name);
-            accountCell(row, (pool.nodes || []).join(', '));
-            accountCell(row, pool.fallback || 'none');
-            accountCell(row, pool.enabled ? '启用' : '停用');
+            renderPoolSubsetCell(accountCell(row, ''), pool.nodes || []);
+            accountCell(row, POOL_FALLBACK_LABELS[pool.fallback] || pool.fallback || '不回落');
+            const statusText = pool.enabled ? '启用' : '停用 · 该池用户回落全部节点';
+            const statusCell = accountCell(row, statusText);
+            if (!pool.enabled) statusCell.title = '停用后不再发布分池规则，池内用户实际使用全部节点';
             accountCell(row, pool.note);
             accountActions(row, [
               {label: '编辑', handler: () => editAccountPool(pool)},
@@ -1882,7 +1945,10 @@
     }
     function resetAccountPoolForm() {
       editingPool = null;
-      for (const id of ['accountPoolName','accountPoolNodes','accountPoolNote']) document.getElementById(id).value = '';
+      document.getElementById('accountPoolName').value = '';
+      document.getElementById('accountPoolNote').value = '';
+      poolSelectedNodes = [];
+      renderPoolNodeSelection();
       document.getElementById('accountPoolFallback').value = 'none';
       document.getElementById('accountPoolEnabled').checked = true;
       setAccountMode('pool', false);
@@ -1890,11 +1956,234 @@
     function editAccountPool(pool) {
       editingPool = pool.name;
       document.getElementById('accountPoolName').value = pool.name;
-      document.getElementById('accountPoolNodes').value = (pool.nodes || []).join(', ');
+      poolSelectedNodes = (pool.nodes || []).slice();
+      renderPoolNodeSelection();
       document.getElementById('accountPoolFallback').value = pool.fallback || 'none';
       document.getElementById('accountPoolEnabled').checked = pool.enabled !== false;
       document.getElementById('accountPoolNote').value = pool.note || '';
       setAccountMode('pool', true);
+    }
+    // ---- 分池节点子集：勾选器 ------------------------------------------------
+    // 以前是「手输逗号分隔的 tag」文本框：tag 拼错或订阅改名后分池静默变空。
+    // 现在改为可搜索的多选列表，并把当前节点列表中不存在的 tag 标为「未匹配」，
+    // 编辑时默认保留，取消勾选才会移除。
+    const POOL_PICKER_RENDER_LIMIT = 200;
+    const POOL_NODE_STATE_LABEL = {healthy:'健康', pending:'待检查', unavailable:'不可用', blacklisted:'已拉黑'};
+    const POOL_FALLBACK_LABELS = {none:'不回落', default_pool:'回落默认池', direct:'直连'};
+    let poolSelectedNodes = [];
+    let poolPickerDraft = [];
+    let poolNodeCacheLoaded = false;
+
+    function poolNodeIndex() {
+      const index = new Map();
+      for (const node of allNodesCache) { if (node && node.tag) index.set(node.tag, node); }
+      return index;
+    }
+    function poolNodeBadge(node) {
+      const state = nodeStatus(node);
+      const cls = state === 'healthy' ? 'badge-healthy' : state === 'pending' ? 'badge-offline' : 'badge-error';
+      return {cls, text: POOL_NODE_STATE_LABEL[state] || state};
+    }
+    async function ensureNodeCacheForPools() {
+      if (poolNodeCacheLoaded || allNodesCache.length) { poolNodeCacheLoaded = true; return; }
+      try {
+        const data = await requestJSON('/api/nodes');
+        allNodesCache = data.nodes || [];
+        extMetaCache = data.extension_meta || {};
+        poolNodeCacheLoaded = true;
+      } catch (_) { /* 节点列表读取失败不阻塞分池表单，弹窗内会提示 */ }
+    }
+    function renderPoolNodeSelection() {
+      const chips = document.getElementById('accountPoolNodesChips');
+      const summary = document.getElementById('accountPoolNodesSummary');
+      if (!chips || !summary) return;
+      chips.replaceChildren();
+      if (!poolSelectedNodes.length) { summary.textContent = '未选择 · 使用全部节点'; return; }
+      const index = poolNodeIndex();
+      const canJudge = poolNodeCacheLoaded;
+      const healthy = poolSelectedNodes.filter(tag => index.has(tag) && nodeStatus(index.get(tag)) === 'healthy').length;
+      const unmatched = canJudge ? poolSelectedNodes.filter(tag => !index.has(tag)).length : 0;
+      summary.textContent = `已选 ${poolSelectedNodes.length} 个节点` + (canJudge ? ` · 健康 ${healthy}` : '') + (unmatched ? ` · 未匹配 ${unmatched}` : '');
+      const shown = poolSelectedNodes.slice(0, 4);
+      for (const tag of shown) {
+        const node = index.get(tag);
+        const chip = document.createElement('span');
+        chip.className = 'pool-node-chip' + (canJudge && !node ? ' unmatched' : '');
+        const label = document.createElement('span');
+        label.textContent = node ? (node.name || tag) : tag;
+        label.title = node ? `${tag} · ${POOL_NODE_STATE_LABEL[nodeStatus(node)] || ''}` : `${tag}${canJudge ? ' · 当前节点列表中不存在' : ''}`;
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '×';
+        remove.setAttribute('aria-label', `移除节点 ${tag}`);
+        remove.onclick = () => { poolSelectedNodes = poolSelectedNodes.filter(t => t !== tag); renderPoolNodeSelection(); };
+        chip.appendChild(label);
+        chip.appendChild(remove);
+        chips.appendChild(chip);
+      }
+      if (poolSelectedNodes.length > shown.length) {
+        const more = document.createElement('span');
+        more.className = 'pool-node-chip';
+        more.textContent = `+${poolSelectedNodes.length - shown.length}`;
+        more.title = poolSelectedNodes.slice(shown.length).join(', ');
+        chips.appendChild(more);
+      }
+    }
+    function renderPoolSubsetCell(td, nodes) {
+      td.replaceChildren();
+      if (!nodes.length) { td.textContent = '全部节点'; return; }
+      const index = poolNodeIndex();
+      const canJudge = poolNodeCacheLoaded;
+      const chips = document.createElement('div');
+      chips.className = 'pool-node-chips';
+      chips.style.marginTop = '0';
+      const shown = nodes.slice(0, 3);
+      for (const tag of shown) {
+        const chip = document.createElement('span');
+        chip.className = 'pool-node-chip' + (canJudge && !index.has(tag) ? ' unmatched' : '');
+        chip.textContent = index.has(tag) ? (index.get(tag).name || tag) : tag;
+        chip.title = index.has(tag) ? tag : `${tag}${canJudge ? ' · 当前节点列表中不存在' : ''}`;
+        chips.appendChild(chip);
+      }
+      if (nodes.length > shown.length) {
+        const more = document.createElement('span');
+        more.className = 'pool-node-chip';
+        more.textContent = `+${nodes.length - shown.length}`;
+        more.title = nodes.slice(shown.length).join(', ');
+        chips.appendChild(more);
+      }
+      td.appendChild(chips);
+      const stat = document.createElement('div');
+      stat.className = 'form-help';
+      const healthy = nodes.filter(tag => index.has(tag) && nodeStatus(index.get(tag)) === 'healthy').length;
+      const unmatched = canJudge ? nodes.filter(tag => !index.has(tag)).length : 0;
+      stat.textContent = `${nodes.length} 个节点` + (canJudge ? ` · 健康 ${healthy}` : '') + (unmatched ? ` · 未匹配 ${unmatched}` : '');
+      td.appendChild(stat);
+    }
+    async function openPoolNodePicker() {
+      await ensureNodeCacheForPools();
+      poolPickerDraft = poolSelectedNodes.slice();
+      const search = document.getElementById('poolNodeSearch');
+      if (search) search.value = '';
+      renderPoolNodePicker();
+      showModal('poolNodePickerOverlay');
+      setTimeout(() => search && search.focus(), 0);
+    }
+    function closePoolNodePicker() { closeModal('poolNodePickerOverlay'); }
+    function confirmPoolNodePicker() {
+      poolSelectedNodes = poolPickerDraft.slice();
+      renderPoolNodeSelection();
+      closeModal('poolNodePickerOverlay');
+    }
+    function poolPickerQuery() {
+      const el = document.getElementById('poolNodeSearch');
+      return el ? el.value.trim().toLowerCase() : '';
+    }
+    function poolPickerMatches() {
+      const query = poolPickerQuery();
+      const nodes = allNodesCache.slice();
+      if (!query) return nodes;
+      return nodes.filter(n => [n.name, n.tag, n.region, n.country].some(v => String(v == null ? '' : v).toLowerCase().includes(query)));
+    }
+    function poolPickerRow(tag, node) {
+      const label = document.createElement('label');
+      label.className = 'pool-picker-row';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = poolPickerDraft.includes(tag);
+      box.setAttribute('aria-label', `选择节点 ${tag}`);
+      box.onchange = () => {
+        if (box.checked) { if (!poolPickerDraft.includes(tag)) poolPickerDraft.push(tag); }
+        else poolPickerDraft = poolPickerDraft.filter(t => t !== tag);
+        updatePoolPickerStatus();
+      };
+      const main = document.createElement('div');
+      main.className = 'pool-picker-main';
+      const name = document.createElement('div');
+      name.className = 'pool-picker-name';
+      name.textContent = node ? (node.name || tag) : tag;
+      const meta = document.createElement('div');
+      meta.className = 'pool-picker-meta';
+      meta.textContent = node
+        ? `${tag} · ${String(node.region || 'other').toUpperCase()} · ${POOL_NODE_STATE_LABEL[nodeStatus(node)] || ''}${node.last_latency_ms > 0 ? ' · ' + node.last_latency_ms + 'ms' : ''}`
+        : `${tag} · 当前节点列表中不存在`;
+      main.appendChild(name);
+      main.appendChild(meta);
+      const badge = document.createElement('span');
+      if (node) {
+        const info = poolNodeBadge(node);
+        badge.className = 'badge ' + info.cls;
+        badge.textContent = info.text;
+      } else {
+        badge.className = 'badge badge-warning';
+        badge.textContent = '未匹配';
+      }
+      label.appendChild(box);
+      label.appendChild(main);
+      label.appendChild(badge);
+      return label;
+    }
+    function updatePoolPickerStatus() {
+      const status = document.getElementById('poolPickerStatus');
+      if (!status) return;
+      if (!poolPickerDraft.length) { status.textContent = '未选择 · 该分池将使用全部节点'; return; }
+      const index = poolNodeIndex();
+      const canJudge = poolNodeCacheLoaded;
+      const healthy = poolPickerDraft.filter(tag => index.has(tag) && nodeStatus(index.get(tag)) === 'healthy').length;
+      const unmatched = canJudge ? poolPickerDraft.filter(tag => !index.has(tag)).length : 0;
+      status.textContent = `已选 ${poolPickerDraft.length} 个节点` + (canJudge ? ` · 健康 ${healthy}` : '') + (unmatched ? ` · 未匹配 ${unmatched}` : '');
+    }
+    function renderPoolNodePicker() {
+      const list = document.getElementById('poolNodePickerList');
+      if (!list) return;
+      const index = poolNodeIndex();
+      list.replaceChildren();
+      const unmatched = poolNodeCacheLoaded ? poolPickerDraft.filter(tag => !index.has(tag)) : [];
+      if (unmatched.length) {
+        const group = document.createElement('div');
+        group.className = 'pool-picker-group';
+        group.textContent = '当前节点列表中不存在 · 取消勾选即从分池移除';
+        list.appendChild(group);
+        for (const tag of unmatched) list.appendChild(poolPickerRow(tag, null));
+      }
+      const rank = n => { const s = nodeStatus(n); return s === 'healthy' ? 0 : s === 'pending' ? 1 : s === 'unavailable' ? 2 : 3; };
+      const matches = poolPickerMatches().sort((a, b) => {
+        const diff = rank(a) - rank(b);
+        if (diff) return diff;
+        const la = a.last_latency_ms > 0 ? a.last_latency_ms : Infinity;
+        const lb = b.last_latency_ms > 0 ? b.last_latency_ms : Infinity;
+        if (la !== lb) return la - lb;
+        return String(a.name || a.tag).localeCompare(String(b.name || b.tag), 'zh-CN');
+      });
+      if (!matches.length) {
+        const empty = document.createElement('div');
+        empty.className = 'pool-picker-empty';
+        empty.textContent = allNodesCache.length
+          ? '没有匹配的节点，请调整搜索关键字。'
+          : (poolNodeCacheLoaded ? '暂无节点数据，请先在「节点配置」中添加节点或刷新订阅。' : '节点列表读取失败，请关闭后重试，或先回到监控看板刷新。');
+        list.appendChild(empty);
+      }
+      const visible = matches.slice(0, POOL_PICKER_RENDER_LIMIT);
+      for (const node of visible) list.appendChild(poolPickerRow(node.tag, node));
+      if (matches.length > visible.length) {
+        const more = document.createElement('div');
+        more.className = 'pool-picker-empty';
+        more.textContent = `仅显示前 ${POOL_PICKER_RENDER_LIMIT} 个匹配节点，共 ${matches.length} 个；请输入关键字缩小范围。`;
+        list.appendChild(more);
+      }
+      updatePoolPickerStatus();
+    }
+    function poolPickerBulk(mode) {
+      if (mode === 'clear') {
+        poolPickerDraft = [];
+      } else if (mode === 'healthy') {
+        poolPickerDraft = allNodesCache.filter(n => nodeStatus(n) === 'healthy').map(n => n.tag);
+      } else {
+        for (const node of poolPickerMatches()) {
+          if (!poolPickerDraft.includes(node.tag)) poolPickerDraft.push(node.tag);
+        }
+      }
+      renderPoolNodePicker();
     }
     function resetAccountUserForm() {
       editingUser = null;
@@ -1920,7 +2209,7 @@
       const name = document.getElementById('accountPoolName').value.trim();
       const body = {
         name,
-        nodes: document.getElementById('accountPoolNodes').value.split(',').map(s => s.trim()).filter(Boolean),
+        nodes: poolSelectedNodes.slice(),
         fallback: document.getElementById('accountPoolFallback').value,
         enabled: document.getElementById('accountPoolEnabled').checked,
         note: document.getElementById('accountPoolNote').value.trim()
@@ -3093,7 +3382,8 @@
         const mgmt = d.management || {};
         document.getElementById('settingMgmtListen').value = mgmt.listen || '';
         document.getElementById('settingMgmtPassword').value = mgmt.password || '';
-        document.getElementById('settingProbeConcurrency').value = mgmt.probe_concurrency || 32;
+        document.getElementById('settingProbeConcurrency').value = mgmt.probe_concurrency || 8;
+        document.getElementById('settingProbeActiveLimit').value = mgmt.probe_active_limit ?? 100;
         // GeoIP
         const geo = d.geoip || {};
         document.getElementById('settingGeoIPEnabled').checked = geo.enabled || false;
@@ -3163,6 +3453,7 @@
         mgmt_listen: document.getElementById('settingMgmtListen').value,
         mgmt_password: document.getElementById('settingMgmtPassword').value,
         mgmt_probe_concurrency: document.getElementById('settingProbeConcurrency').value,
+        mgmt_probe_active_limit: document.getElementById('settingProbeActiveLimit').value,
         geoip_enabled: document.getElementById('settingGeoIPEnabled').checked,
         geoip_db: document.getElementById('settingGeoIPDBPath').value,
         geoip_listen: document.getElementById('settingGeoIPListen').value,
@@ -3245,7 +3536,8 @@
           management: {
             listen: document.getElementById('settingMgmtListen').value,
             password: document.getElementById('settingMgmtPassword').value,
-            probe_concurrency: parseInt(document.getElementById('settingProbeConcurrency').value) || 32,
+            probe_concurrency: parseInt(document.getElementById('settingProbeConcurrency').value) || 8,
+            probe_active_limit: parseInt(document.getElementById('settingProbeActiveLimit').value) || 0,
           },
           log: {
             output: document.getElementById('settingLogOutput').value,
@@ -3578,6 +3870,7 @@
       if(stats) stats.innerHTML=[
         extKV('扩展状态',d.enabled?'已启用':'未启用',d.enabled?'ok':'warn'),
         extKV('候选节点',d.candidates), extKV('已入池',d.admitted,'ok'),
+        extKV('已测黑名单',d.blacklisted),
         extKV('验证结果',(d.results||[]).length), extKV('准入分数线',d.verification&&d.verification.min_score),
         extKV('最近刷新',d.last_refresh)
       ].join('');
@@ -3717,9 +4010,17 @@
       ['region_url','地域查询模板','text',{help:'支持 {ip} 占位符'}],
       ['region_disabled','关闭地域实测','checkbox'], ['direct_ip_url','直连 IP 回显','text'],
       ['timeout','单次超时','text',{ph:'8s'}], ['concurrency','验证并发','number'],
+      ['batch_size','每批验证数','number',{ph:'5',help:'每批最多同时发起的验证数量'}],
+      ['batch_interval','批间间隔','text',{ph:'200ms',help:'两批之间的停顿，用于削峰'}],
+      ['active_connection_limit','活跃连接让路阈值','number',{ph:'100',help:'活跃代理连接达到该值时暂停下一轮抓取/验证，默认 100，0 = 不启用'}],
       ['retries','复检次数','number'], ['retry_interval','复检间隔','text',{ph:'200ms'}],
       ['rate_limit_per_min','每分钟请求上限','number'], ['min_score','准入分数线','number'],
       ['recheck_interval','定时复检间隔','text',{ph:'10m'}], ['max_failures','连续失败剔除阈值','number'],
+      ['blacklist_timeout','超时黑名单时长','text',{ph:'10m',help:'0s = 不拉黑'}],
+      ['blacklist_unreachable','不可达黑名单时长','text',{ph:'30m'}],
+      ['blacklist_score','低分黑名单时长','text',{ph:'1h'}],
+      ['blacklist_hard','硬拒黑名单时长','text',{ph:'24h',help:'不真实 / 疑似 MITM 等硬拒绝'}],
+      ['blacklist_persist','黑名单跨重启保留','checkbox'],
       ['no_proxy','免代理目标','text',{ph:'proxy-pool,proxy-redis,localhost,127.0.0.1'}]
     ];
     const EXT_PROVIDER_BASE=[

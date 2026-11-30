@@ -209,11 +209,118 @@ type VerificationConfig struct {
 	RecheckInterval string `yaml:"recheck_interval" json:"recheck_interval"`
 	MaxFailures     int    `yaml:"max_failures" json:"max_failures"`
 	NoProxy         string `yaml:"no_proxy" json:"no_proxy"`
+	// Tested-candidate blacklist. Keys are normalized ip:port endpoints, so one
+	// server is not re-tested by another source or a later round within the TTL.
+	// An empty duration keeps its default; "0s" disables blacklisting for that
+	// reason so the candidate is retried on the next round.
+	BlacklistTimeout     string `yaml:"blacklist_timeout" json:"blacklist_timeout"`
+	BlacklistUnreachable string `yaml:"blacklist_unreachable" json:"blacklist_unreachable"`
+	BlacklistScore       string `yaml:"blacklist_score" json:"blacklist_score"`
+	BlacklistHard        string `yaml:"blacklist_hard" json:"blacklist_hard"`
+	// BlacklistPersist keeps the blacklist across restarts (default true).
+	BlacklistPersist *bool `yaml:"blacklist_persist,omitempty" json:"blacklist_persist"`
+	// BatchSize / BatchInterval pace a verification round: at most BatchSize
+	// dials start per batch, and consecutive batches are spaced by
+	// BatchInterval, so a large candidate list never floods the uplink.
+	BatchSize     int    `yaml:"batch_size" json:"batch_size"`
+	BatchInterval string `yaml:"batch_interval" json:"batch_interval"`
+	// ActiveConnectionLimit pauses background verification while the proxy is
+	// carrying at least this many live connections. Omitted means the default
+	// (100); an explicit 0 disables the gate.
+	ActiveConnectionLimit *int `yaml:"active_connection_limit,omitempty" json:"active_connection_limit"`
 	// Authenticity proves a mapped candidate really is a forwarding proxy,
 	// and MITM detects upstream TLS/content interception. Both are opt-in
 	// additions to the existing verification dimensions.
 	Authenticity AuthenticityConfig `yaml:"authenticity" json:"authenticity"`
 	MITM         MITMConfig         `yaml:"mitm" json:"mitm"`
+}
+
+// Blacklist TTL defaults. Hard rejections (MITM / authenticity / unknown) stay
+// out for a day because a hijacked endpoint is unlikely to recover quickly.
+const (
+	DefaultBlacklistTimeout     = 10 * time.Minute
+	DefaultBlacklistUnreachable = 6 * time.Hour
+	DefaultBlacklistScore       = time.Hour
+	DefaultBlacklistHard        = 24 * time.Hour
+)
+
+// parseBlacklistDuration distinguishes "unset" (use the default) from an
+// explicit "0s" (disable blacklisting for that reason). ParseDuration cannot be
+// used here because it maps every non-positive value back to the default.
+func parseBlacklistDuration(value string, def time.Duration) time.Duration {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return def
+	}
+	parsed, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return def
+	}
+	if parsed <= 0 {
+		return 0
+	}
+	if parsed > 30*24*time.Hour {
+		return 30 * 24 * time.Hour
+	}
+	return parsed
+}
+
+// BlacklistTTL returns how long a rejection reason keeps its endpoint out of
+// the verification queue. A zero result means "retry next round".
+func (v VerificationConfig) BlacklistTTL(reason string) time.Duration {
+	switch reason {
+	case "timeout":
+		return parseBlacklistDuration(v.BlacklistTimeout, DefaultBlacklistTimeout)
+	case "unreachable":
+		return parseBlacklistDuration(v.BlacklistUnreachable, DefaultBlacklistUnreachable)
+	case "score_below_min":
+		return parseBlacklistDuration(v.BlacklistScore, DefaultBlacklistScore)
+	default:
+		return parseBlacklistDuration(v.BlacklistHard, DefaultBlacklistHard)
+	}
+}
+
+// BlacklistPersistEnabled reports whether the tested blacklist survives a
+// restart. Omitted means enabled.
+func (v VerificationConfig) BlacklistPersistEnabled() bool {
+	return v.BlacklistPersist == nil || *v.BlacklistPersist
+}
+
+// DefaultActiveConnectionLimit is the live-connection count at which background
+// verification yields to client traffic unless the operator overrides it.
+const DefaultActiveConnectionLimit = 100
+
+// ActiveConnectionLimitOrDefault returns the live-connection threshold that
+// pauses background verification. An explicit 0 disables the gate.
+func (v VerificationConfig) ActiveConnectionLimitOrDefault() int {
+	if v.ActiveConnectionLimit == nil {
+		return DefaultActiveConnectionLimit
+	}
+	value := *v.ActiveConnectionLimit
+	if value < 0 {
+		return 0
+	}
+	if value > 1000000 {
+		return 1000000
+	}
+	return value
+}
+
+// VerificationBatch returns the effective verification batch size and the pause
+// between batches.
+func (v VerificationConfig) VerificationBatch() (int, time.Duration) {
+	size := v.BatchSize
+	if size <= 0 {
+		size = 5
+	}
+	if size > 1000 {
+		size = 1000
+	}
+	interval := parseBlacklistDuration(v.BatchInterval, 200*time.Millisecond)
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	return size, interval
 }
 
 // AuthenticityConfig controls "is this a real proxy" checks.
@@ -460,8 +567,29 @@ func ValidateExtensionConfig(ext ExtensionConfig) error {
 	v := ext.Verification
 	if v.Concurrency < 0 || v.Concurrency > 1024 || v.Retries < 0 || v.Retries > 20 ||
 		v.RatePerMin < 0 || v.RatePerMin > 100000 || v.MinScore < 0 || v.MinScore > 100 ||
-		v.MaxFailures < 0 || v.MaxFailures > 100 {
+		v.MaxFailures < 0 || v.MaxFailures > 100 ||
+		v.BatchSize < 0 || v.BatchSize > 1000 ||
+		(v.ActiveConnectionLimit != nil && (*v.ActiveConnectionLimit < 0 || *v.ActiveConnectionLimit > 1000000)) {
 		return fmt.Errorf("verification numeric settings out of range")
+	}
+	for _, duration := range []struct{ name, value string }{
+		{"verification.blacklist_timeout", v.BlacklistTimeout},
+		{"verification.blacklist_unreachable", v.BlacklistUnreachable},
+		{"verification.blacklist_score", v.BlacklistScore},
+		{"verification.blacklist_hard", v.BlacklistHard},
+		{"verification.batch_interval", v.BatchInterval},
+	} {
+		trimmed := strings.TrimSpace(duration.value)
+		if trimmed == "" {
+			continue
+		}
+		parsed, err := time.ParseDuration(trimmed)
+		if err != nil {
+			return fmt.Errorf("%s must be a duration (e.g. 10m, 0s)", duration.name)
+		}
+		if parsed < 0 {
+			return fmt.Errorf("%s must not be negative (use 0s to disable)", duration.name)
+		}
 	}
 	if v.Authenticity.IsEnabled() && strings.TrimSpace(v.Authenticity.CheckURL) != "" {
 		if u, err := url.Parse(v.Authenticity.CheckURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
@@ -504,6 +632,16 @@ func SanitizeExtensionConfig(ext ExtensionConfig) ExtensionConfig {
 	out.Verification.MITM.TrustedFingerprints = append([]string(nil), ext.Verification.MITM.TrustedFingerprints...)
 	out.Verification.MITM.BlacklistIPs = append([]string(nil), ext.Verification.MITM.BlacklistIPs...)
 	out.Verification.MITM.BlacklistFingerprints = append([]string(nil), ext.Verification.MITM.BlacklistFingerprints...)
+	// Omitted means "keep the blacklist across restarts"; surface the effective
+	// value so the WebUI checkbox reflects reality instead of an unset field.
+	if out.Verification.BlacklistPersist == nil {
+		enabled := true
+		out.Verification.BlacklistPersist = &enabled
+	}
+	if out.Verification.ActiveConnectionLimit == nil {
+		limit := DefaultActiveConnectionLimit
+		out.Verification.ActiveConnectionLimit = &limit
+	}
 	return out
 }
 

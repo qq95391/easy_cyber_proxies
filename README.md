@@ -163,10 +163,18 @@ extension:
     echo_ip_url: "https://httpbin.org/ip"
     min_score: 40
     timeout: 8s
-    concurrency: 32
+    concurrency: 6      # 验证并发（后台任务，默认 6）
+    batch_size: 5       # 每批验证数量
+    batch_interval: 200ms
+    active_connection_limit: 100   # 活跃连接达到该值时暂停本轮抓取/验证，0 = 不启用
     retries: 3
     recheck_interval: 10m
     max_failures: 3
+    blacklist_timeout: 10m         # 已测节点黑名单（按 ip:port 去重）
+    blacklist_unreachable: 6h
+    blacklist_score: 1h
+    blacklist_hard: 24h
+    blacklist_persist: true        # 落盘，重启后仍生效
     authenticity:
       action: reject      # reject / mark / downgrade
     mitm:

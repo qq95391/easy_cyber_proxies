@@ -97,6 +97,7 @@ test('account pool and user edit flows submit PUT with quota fields',async()=>{
  await f.run('submitAccountPool()');
  const poolCall=calls.find(c=>c.path==='/api/accounts/pools/team-a');
  assert.ok(poolCall);assert.equal(poolCall.method,'PUT');
+ assert.deepEqual(JSON.parse(poolCall.body).nodes,['n1']);
  assert.equal(f.element('accountPoolName').disabled,false);
  assert.equal(f.element('accountPoolSubmit').textContent,'新建分池');
  f.run(`editAccountUser({username:'alice',display_name:'A',pool:'team-a',enabled:true,max_sessions:5,max_conns:2,note:'note',expires_at:'',credential_version:1})`);
@@ -108,6 +109,47 @@ test('account pool and user edit flows submit PUT with quota fields',async()=>{
  const body=JSON.parse(userCall.body);
  assert.equal(body.max_sessions,5);assert.equal(body.max_conns,2);assert.equal(body.note,'note');
  assert.equal(body.password,'');
+});
+
+test('accounts page warns when account routing cannot take effect',async()=>{
+ const f=await fixture();
+ f.context.showToast=()=>{};
+ f.context.fetch=async path=>new Response(JSON.stringify(
+  path==='/api/accounts'
+   ?{users:[],pools:[{name:'team-a',nodes:[],fallback:'none',enabled:false,note:''}],audit:[],pool_routing:{active:false,reason:'主入口未配置用户名，账号认证与分池都不会生效。'}}
+   :{nodes:[]}),{headers:{'Content-Type':'application/json'}});
+ await f.run('loadAccounts()');
+ assert.equal(f.element('accountsRoutingBanner').hidden,false);
+ assert.match(f.element('accountsRoutingBanner').textContent,/主入口未配置用户名/);
+});
+
+test('pool node subset is picked from the node list instead of typed tags',async()=>{
+ const f=await fixture(),calls=[];
+ f.context.showToast=()=>{};
+ f.context.fetch=async(path,options)=>{calls.push({path,method:options&&options.method,body:options&&options.body});
+  return new Response(JSON.stringify({users:[],pools:[],audit:[]}),{headers:{'Content-Type':'application/json'}});};
+ // "gone" 是历史 tag，当前节点列表里已不存在：编辑时必须保留可勾选状态并可移除。
+ f.context.pickerNodes=[{tag:'n1',name:'Healthy One',region:'hk',initial_check_done:true,available:true,last_latency_ms:12},
+  {tag:'n2',name:'Down Two',region:'us',initial_check_done:true,available:false,last_latency_ms:0}];
+ f.run('allNodesCache=pickerNodes; poolNodeCacheLoaded=true; editingPool="team-a"; poolSelectedNodes=["gone"]; renderPoolNodeSelection();');
+ assert.match(f.element('accountPoolNodesSummary').textContent,/已选 1 个节点.*未匹配 1/);
+ await f.run('openPoolNodePicker()');
+ assert.match(f.element('poolPickerStatus').textContent,/已选 1 个节点.*未匹配 1/);
+ f.run("poolPickerBulk('matches')");
+ assert.match(f.element('poolPickerStatus').textContent,/已选 3 个节点/);
+ f.run("poolPickerBulk('healthy')");
+ assert.match(f.element('poolPickerStatus').textContent,/已选 1 个节点 · 健康 1/);
+ f.run("poolPickerBulk('clear')");
+ assert.equal(f.element('poolPickerStatus').textContent,'未选择 · 该分池将使用全部节点');
+ f.run("poolPickerBulk('matches')");
+ f.run('confirmPoolNodePicker()');
+ assert.match(f.element('accountPoolNodesSummary').textContent,/已选 2 个节点 · 健康 1/);
+ assert.equal(f.element('accountPoolNodesChips').innerHTML.includes('gone'),false);
+ f.element('accountPoolName').value='team-a';
+ await f.run('submitAccountPool()');
+ const call=calls.find(c=>c.path==='/api/accounts/pools/team-a');
+ assert.ok(call);assert.equal(call.method,'PUT');
+ assert.deepEqual(JSON.parse(call.body).nodes,['n1','n2']);
 });
 
 test('metrics window selector, SSE stream and node metric columns',async()=>{

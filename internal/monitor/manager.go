@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"easy_proxies/internal/metrics"
+
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -27,6 +29,9 @@ type Config struct {
 	ExternalIP       string // 外部 IP 地址，用于导出时替换 0.0.0.0
 	SkipCertVerify   bool   // 全局跳过 SSL 证书验证
 	ProbeConcurrency int    // 并发探测线程数（批量探测与周期健康检查共用）
+	// ProbeActiveLimit defers a sweep while this many upstream connections are
+	// live, so background probes never fight client traffic. 0 disables it.
+	ProbeActiveLimit int
 	// ExtensionHandler and ExtensionMeta are injected at construction time
 	// because Start() may block on its first health check, making a post-Start
 	// hook unreliable.
@@ -122,6 +127,9 @@ type Manager struct {
 	probeTLS         bool   // strict mode: probe via TLS with certificate verification
 	probeReady       bool
 	probeConcurrency int
+	// probeActiveLimit defers a sweep while this many upstream connections are
+	// live. 0 disables the gate.
+	probeActiveLimit int
 	mu               sync.RWMutex
 	nodes            map[string]*entry
 	ctx              context.Context
@@ -166,17 +174,16 @@ type Logger interface {
 }
 
 // clampProbeConcurrency is the single source of truth for the periodic probe
-// worker count: 0/unset → 32 default, then bounded to [8, 1024]. The high
-// ceiling lets large inventories (thousands of nodes) finish the initial sweep
-// in minutes instead of ~an hour; fd use is ~2× the worker count, well within a
-// raised nofile limit. Used by every write path (NewManager, SetProbeConcurrency)
-// so batch and periodic probes can never disagree on the ceiling.
+// worker count: 0/unset → 8 default, then bounded to [2, 1024]. The default
+// stays low because the sweep shares the uplink with live proxy traffic; large
+// inventories can raise it explicitly. Used by every write path (NewManager,
+// SetProbeConcurrency) so batch and periodic probes cannot disagree.
 func clampProbeConcurrency(n int) int {
 	if n <= 0 {
-		n = 32
-	}
-	if n < 8 {
 		n = 8
+	}
+	if n < 2 {
+		n = 2
 	}
 	if n > 1024 {
 		n = 1024
@@ -226,6 +233,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		ctx:              ctx,
 		cancel:           cancel,
 		probeConcurrency: clampProbeConcurrency(cfg.ProbeConcurrency),
+		probeActiveLimit: clampProbeActiveLimit(cfg.ProbeActiveLimit),
 	}
 	m.probeDst, m.probeHost, m.probeTLS, m.probeReady = resolveProbeTarget(cfg.ProbeTarget, cfg.SkipCertVerify)
 	return m, nil
@@ -252,6 +260,33 @@ func (m *Manager) ProbeConcurrency() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.probeConcurrency
+}
+
+// clampProbeActiveLimit bounds the live-connection threshold that defers a
+// health sweep. 0 keeps the gate disabled.
+func clampProbeActiveLimit(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n > 1000000 {
+		return 1000000
+	}
+	return n
+}
+
+// SetProbeActiveLimit updates the sweep deferral threshold (0 disables it).
+func (m *Manager) SetProbeActiveLimit(n int) {
+	n = clampProbeActiveLimit(n)
+	m.mu.Lock()
+	m.probeActiveLimit = n
+	m.mu.Unlock()
+}
+
+// ProbeActiveLimit returns the current sweep deferral threshold.
+func (m *Manager) ProbeActiveLimit() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.probeActiveLimit
 }
 
 // SetProbeTarget re-derives the probe destination and strict-TLS decision from
@@ -349,11 +384,51 @@ func (m *Manager) probeAllNodes(timeout time.Duration) {
 	}
 }
 
+// waitForQuietLoad waits up to a minute for live connections to fall below the
+// threshold before a sweep starts. It reports false when the window elapsed or
+// the manager shut down, in which case the sweep is skipped rather than queued.
+func (m *Manager) waitForQuietLoad(limit int) bool {
+	if limit <= 0 {
+		return true
+	}
+	if metrics.ActiveConnections() < int64(limit) {
+		return true
+	}
+	deadline := time.NewTimer(time.Minute)
+	defer deadline.Stop()
+	poll := time.NewTicker(3 * time.Second)
+	defer poll.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return false
+		case <-deadline.C:
+			return false
+		case <-poll.C:
+			if metrics.ActiveConnections() < int64(limit) {
+				return true
+			}
+		}
+	}
+}
+
 // runProbeSweep checks all registered nodes concurrently. It is only ever
 // invoked by probeAllNodes, which guarantees single-flight execution, so the
 // shared probeSweep* progress counters are never written by two sweeps at once.
 func (m *Manager) runProbeSweep(timeout time.Duration) {
 	if m.ctx.Err() != nil {
+		return
+	}
+	// Background health checks yield to live proxy traffic: a sweep started
+	// while hundreds of clients are transferring data adds latency to all of
+	// them. Wait briefly for a quiet window, then skip this round entirely.
+	if limit := m.ProbeActiveLimit(); limit > 0 && !m.waitForQuietLoad(limit) {
+		m.mu.RLock()
+		logger := m.logger
+		m.mu.RUnlock()
+		if logger != nil {
+			logger.Warn("health check deferred: ", metrics.ActiveConnections(), " active connections (limit ", limit, ")")
+		}
 		return
 	}
 	m.mu.RLock()

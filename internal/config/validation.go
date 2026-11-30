@@ -60,6 +60,9 @@ func (c *Config) ValidateManagementSettings() error {
 	if c.Management.ProbeConcurrency < 0 || c.Management.ProbeConcurrency > 1024 {
 		return fmt.Errorf("management.probe_concurrency must be from 1 to 1024 or 0 for default")
 	}
+	if c.Management.ProbeActiveLimit != nil && (*c.Management.ProbeActiveLimit < 0 || *c.Management.ProbeActiveLimit > 1000000) {
+		return fmt.Errorf("management.probe_active_limit must be from 0 to 1000000 or omit for default")
+	}
 	if c.Sticky.SessionTTL < 0 || c.Sticky.SessionTTL > MaxSessionTTL {
 		return fmt.Errorf("sticky.session_ttl must be positive and at most %s", MaxSessionTTL)
 	}

@@ -71,6 +71,16 @@ func (c *Config) NodeQualityPath() string {
 	return filepath.Join(filepath.Dir(c.filePath), "node_quality.json")
 }
 
+// TestedBlacklistPath returns the extension tested-candidate blacklist sidecar
+// path, or empty when the config path is unknown. The extension falls back to an
+// in-memory blacklist when the path is empty.
+func (c *Config) TestedBlacklistPath() string {
+	if c == nil || c.filePath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(c.filePath), "ext_tested.json")
+}
+
 // LoadAccounts reads the sidecar. A missing file is an empty, valid store.
 func LoadAccounts(path string) (AccountsFile, error) {
 	empty := AccountsFile{Version: accountsFileVersion}

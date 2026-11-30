@@ -41,18 +41,19 @@ func TestProbeAllNodes_NoProbeTargetMarksAvailable(t *testing.T) {
 	}
 }
 
-// TestClampProbeConcurrency_Bounds verifies the widened [8, 1024] range so large
-// inventories can be configured for a fast initial sweep while small/invalid
-// values still floor at a safe worker count.
+// TestClampProbeConcurrency_Bounds verifies the [2, 1024] range: the default is
+// deliberately quiet (8) because the sweep shares the uplink with live traffic,
+// while large inventories can still be configured for a fast initial sweep.
 func TestClampProbeConcurrency_Bounds(t *testing.T) {
 	cases := []struct {
 		in, want int
 	}{
-		{0, 32},    // unset -> default
-		{-5, 32},   // invalid -> default
-		{3, 8},     // below floor -> 8
-		{8, 8},     // floor
-		{512, 512}, // mid-range honored (the point of widening)
+		{0, 8},     // unset -> quiet default
+		{-5, 8},    // invalid -> default
+		{1, 2},     // below floor -> 2
+		{3, 3},     // small explicit value honored
+		{8, 8},     // default
+		{512, 512}, // mid-range honored (the point of the high ceiling)
 		{1024, 1024},
 		{5000, 1024}, // above ceiling -> 1024
 	}

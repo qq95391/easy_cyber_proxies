@@ -255,8 +255,16 @@ type ManagementConfig struct {
 	Listen           string `yaml:"listen"`
 	ProbeTarget      string `yaml:"probe_target"`
 	Password         string `yaml:"password"`          // WebUI 访问密码，为空则不需要密码
-	ProbeConcurrency int    `yaml:"probe_concurrency"` // 并发探测线程数（8-1024，默认 32），大规模节点可调高以加快探测
+	ProbeConcurrency int    `yaml:"probe_concurrency"` // 并发探测线程数（4-1024，默认 8），大规模节点可调高以加快探测
+	// ProbeActiveLimit defers a health sweep while the proxy carries at least
+	// this many live connections. Omitted means the default (100); an explicit
+	// 0 disables the gate.
+	ProbeActiveLimit *int `yaml:"probe_active_limit,omitempty"`
 }
+
+// DefaultProbeActiveLimit is the live-connection count at which the periodic
+// health sweep yields to client traffic.
+const DefaultProbeActiveLimit = 100
 
 // SubscriptionRefreshConfig controls subscription auto-refresh and reload settings.
 type SubscriptionRefreshConfig struct {
@@ -1097,10 +1105,26 @@ func (c *Config) ManagementEnabled() bool {
 func (c *Config) ProbeConcurrencyOrDefault() int {
 	v := c.Management.ProbeConcurrency
 	if v <= 0 {
-		return 32
+		return 8
 	}
 	if v > 1024 {
 		return 1024
+	}
+	return v
+}
+
+// ProbeActiveLimitOrDefault returns the live-connection threshold above which a
+// background health sweep is deferred. An explicit 0 disables the gate.
+func (c *Config) ProbeActiveLimitOrDefault() int {
+	if c.Management.ProbeActiveLimit == nil {
+		return DefaultProbeActiveLimit
+	}
+	v := *c.Management.ProbeActiveLimit
+	if v < 0 {
+		return 0
+	}
+	if v > 1000000 {
+		return 1000000
 	}
 	return v
 }

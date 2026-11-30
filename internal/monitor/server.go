@@ -289,6 +289,7 @@ func (s *Server) SetConfig(cfg *config.Config) {
 		// up WebUI changes after a reload (batch probes read it per request).
 		if s.mgr != nil {
 			s.mgr.SetProbeConcurrency(cfg.ProbeConcurrencyOrDefault())
+			s.mgr.SetProbeActiveLimit(cfg.ProbeActiveLimitOrDefault())
 			// Re-derive the probe destination and strict-TLS mode so changes to
 			// probe_target / skip_cert_verify take effect on the long-lived
 			// manager without a full process restart.
@@ -1118,9 +1119,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				"max_sessions":    cfg.Sticky.MaxSessionsOrDefault(),
 			}
 			resp["management"] = map[string]any{
-				"listen":            cfg.Management.Listen,
-				"password":          cfg.Management.Password,
-				"probe_concurrency": cfg.ProbeConcurrencyOrDefault(),
+				"listen":             cfg.Management.Listen,
+				"password":           cfg.Management.Password,
+				"probe_concurrency":  cfg.ProbeConcurrencyOrDefault(),
+				"probe_active_limit": cfg.ProbeActiveLimitOrDefault(),
 			}
 			resp["geoip"] = map[string]any{
 				"enabled":              cfg.GeoIP.Enabled,
@@ -1174,6 +1176,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				Listen           string `json:"listen"`
 				Password         string `json:"password"`
 				ProbeConcurrency int    `json:"probe_concurrency"`
+				// ProbeActiveLimit defers background sweeps under load; 0
+				// disables the gate, so it must distinguish "unset" from zero.
+				ProbeActiveLimit *int `json:"probe_active_limit"`
 			} `json:"management,omitempty"`
 			Log *struct {
 				Output     string `json:"output"`
@@ -1235,6 +1240,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Management != nil && req.Management.ProbeConcurrency < 0 {
 			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "management.probe_concurrency 须为非负整数"})
+			return
+		}
+		if req.Management != nil && req.Management.ProbeActiveLimit != nil && *req.Management.ProbeActiveLimit < 0 {
+			writeStatusJSON(w, http.StatusBadRequest, map[string]any{"error": "management.probe_active_limit 须为非负整数"})
 			return
 		}
 		if req.Log != nil && (req.Log.MaxSize < 0 || req.Log.MaxBackups < 0 || req.Log.MaxAge < 0) {
@@ -1372,6 +1381,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			candidate.Management.Password = req.Management.Password
 			if req.Management.ProbeConcurrency > 0 {
 				candidate.Management.ProbeConcurrency = req.Management.ProbeConcurrency
+			}
+			if req.Management.ProbeActiveLimit != nil {
+				value := *req.Management.ProbeActiveLimit
+				candidate.Management.ProbeActiveLimit = &value
 			}
 		}
 		if req.Log != nil {

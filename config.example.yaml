@@ -140,15 +140,11 @@ management:
   # probe_active_limit: 100                          # 活跃代理连接达到该值时暂停本轮健康探测，0 = 不限制
 
 # ───────────────────────────────────────────────────────────────
-# DNS 配置（用于节点域名解析，尤其是 VMess）
+# DNS 说明
 # ───────────────────────────────────────────────────────────────
-dns:
-  server: 223.5.5.5         # DNS 服务器地址
-  fallback_servers:          # DNS 解析失败时的备用服务器（主 DNS 为国内 DNS 时自动添加）
-    - 8.8.8.8               # Google DNS
-    - 1.1.1.1               # Cloudflare DNS
-  port: 53                  # DNS 端口
-  strategy: prefer_ipv4     # as_is / prefer_ipv4 / prefer_ipv6 / ipv4_only / ipv6_only
+# 节点连接、订阅与测绘抓取使用系统 DNS（容器内通常为 127.0.0.11 内嵌解析器）。
+# 地域解析如需指定 DNS 服务器，见下方 geoip.dns_* 配置。
+# 旧版 `dns:` 配置段从未被解析，已移除；填写该段不会生效。
 
 # ───────────────────────────────────────────────────────────────
 # GeoIP 地域分区配置（可选）
@@ -161,6 +157,10 @@ geoip:
   database_path: "./GeoLite2-Country.mmdb"           # GeoIP 数据库路径（首次启动时自动下载）
   auto_update_enabled: true                          # 是否启用自动更新数据库（推荐）
   auto_update_interval: 24h                          # 自动更新间隔（默认 24 小时）
+  # 地域解析 DNS（只影响域名节点的地域标签，不影响节点连接与订阅抓取）
+  # dns_server: "223.5.5.5"          # 留空 = 系统 DNS；仅接受 IP（可带端口）
+  # dns_port: 53
+  # dns_fallback: ["8.8.8.8", "1.1.1.1"]   # 主 DNS 失败后按顺序重试
   # 注意：
   #   - 首次启动会自动从 GitHub 下载 GeoIP 数据库（约 9MB）
   #   - 启用 auto_update_enabled 后，数据库会定期自动更新，无需重启容器

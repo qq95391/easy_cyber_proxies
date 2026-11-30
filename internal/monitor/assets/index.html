@@ -1193,8 +1193,11 @@
                   <div class="form-group"><label for="settingGeoIPListen">路由监听地址</label><input type="text" id="settingGeoIPListen" class="setting-input" /></div>
                   <div class="form-group"><label for="settingGeoIPPort">路由端口</label><input type="number" id="settingGeoIPPort" class="setting-input" min="1" max="65535" placeholder="1221" /></div>
                   <div class="form-group"><label for="settingGeoIPUpdateInterval">更新间隔</label><input type="text" id="settingGeoIPUpdateInterval" class="setting-input" placeholder="24h" /></div>
+                  <div class="form-group"><label for="settingGeoIPDNSServer">地域解析 DNS</label><input type="text" id="settingGeoIPDNSServer" class="setting-input" placeholder="223.5.5.5（留空 = 系统 DNS）" /></div>
+                  <div class="form-group"><label for="settingGeoIPDNSPort">DNS 端口</label><input type="number" id="settingGeoIPDNSPort" class="setting-input" min="1" max="65535" placeholder="53" /></div>
+                  <div class="form-group" style="grid-column: 1 / -1;"><label for="settingGeoIPDNSFallback">备用 DNS</label><input type="text" id="settingGeoIPDNSFallback" class="setting-input" placeholder="8.8.8.8, 1.1.1.1（逗号分隔，可选）" /></div>
                 </div>
-                <div style="font-size: 11px; color: var(--text-muted); margin-top: 8px;">首次启用会自动下载 GeoIP 数据库（约 9MB），需重载核心生效</div>
+                <div style="font-size: 11px; color: var(--text-muted); margin-top: 8px;">首次启用会自动下载 GeoIP 数据库（约 9MB），需重载核心生效。地域解析 DNS 只用于域名节点的地域标签，不影响节点连接与订阅抓取；留空使用系统 DNS，备用服务器按顺序重试。</div>
               </div>
             </div>
 
@@ -3408,6 +3411,9 @@
         document.getElementById('settingGeoIPPort').value = geo.port || '';
         document.getElementById('settingGeoIPAutoUpdate').checked = geo.auto_update_enabled || false;
         document.getElementById('settingGeoIPUpdateInterval').value = geo.auto_update_interval && geo.auto_update_interval !== '0s' ? geo.auto_update_interval : '24h';
+        document.getElementById('settingGeoIPDNSServer').value = geo.dns_server || '';
+        document.getElementById('settingGeoIPDNSPort').value = geo.dns_port || 53;
+        document.getElementById('settingGeoIPDNSFallback').value = geo.dns_fallback || '';
         // Log
         const logCfg = d.log || {};
         document.getElementById('settingLogOutput').value = logCfg.output || 'stdout';
@@ -3476,6 +3482,9 @@
         geoip_port: document.getElementById('settingGeoIPPort').value,
         geoip_auto: document.getElementById('settingGeoIPAutoUpdate').checked,
         geoip_interval: document.getElementById('settingGeoIPUpdateInterval').value,
+        geoip_dns_server: document.getElementById('settingGeoIPDNSServer').value,
+        geoip_dns_port: document.getElementById('settingGeoIPDNSPort').value,
+        geoip_dns_fallback: document.getElementById('settingGeoIPDNSFallback').value,
         log_output: document.getElementById('settingLogOutput').value,
         log_max_size: document.getElementById('settingLogMaxSize').value,
         log_max_backups: document.getElementById('settingLogMaxBackups').value,
@@ -3569,6 +3578,9 @@
             port: parseInt(document.getElementById('settingGeoIPPort').value) || 0,
             auto_update_enabled: document.getElementById('settingGeoIPAutoUpdate').checked,
             auto_update_interval: document.getElementById('settingGeoIPUpdateInterval').value || '24h',
+            dns_server: document.getElementById('settingGeoIPDNSServer').value,
+            dns_port: parseInt(document.getElementById('settingGeoIPDNSPort').value) || 0,
+            dns_fallback: document.getElementById('settingGeoIPDNSFallback').value,
           }
         };
         try {

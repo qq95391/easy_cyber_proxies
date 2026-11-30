@@ -303,3 +303,17 @@ test('region buckets and filters cover CN, overseas and unknown',async()=>{
  }
 });
 
+test('geoip region DNS settings feed the core-change snapshot',async()=>{
+ const f=await fixture();
+ for (const id of ['settingGeoIPDNSServer','settingGeoIPDNSPort','settingGeoIPDNSFallback']) {
+  assert.ok(html.includes('id="'+id+'"'),'missing '+id);
+ }
+ f.element('settingGeoIPDNSServer').value='223.5.5.5';
+ f.element('settingGeoIPDNSPort').value='5353';
+ f.element('settingGeoIPDNSFallback').value='8.8.8.8, 1.1.1.1';
+ const snap=JSON.parse(f.run('_buildCoreSnapshot()'));
+ assert.equal(snap.geoip_dns_server,'223.5.5.5');
+ assert.equal(snap.geoip_dns_port,'5353');
+ assert.equal(snap.geoip_dns_fallback,'8.8.8.8, 1.1.1.1');
+ assert.ok(html.includes("dns_server: document.getElementById('settingGeoIPDNSServer').value"),'save payload missing dns_server');
+});

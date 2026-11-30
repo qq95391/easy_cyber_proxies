@@ -69,7 +69,11 @@ type Lookup struct {
 	cancel         context.CancelFunc
 	closed         bool
 	dnsGroup       singleflight.Group
-	resolveHost    func(context.Context, string) ([]net.IPAddr, error)
+	// dnsMu guards resolveHost/resolveTotal: SetDNS may swap them while region
+	// lookups are running.
+	dnsMu        sync.RWMutex
+	resolveHost  func(context.Context, string) ([]net.IPAddr, error)
+	resolveTotal time.Duration
 }
 
 type cachedRegion struct {
@@ -504,12 +508,15 @@ func (l *Lookup) LookupURI(uri string) RegionInfo {
 			if parent == nil {
 				parent = context.Background()
 			}
-			ctx, cancel := context.WithTimeout(parent, 3*time.Second)
-			defer cancel()
-			resolve := l.resolveHost
+			resolve, total := l.resolver()
 			if resolve == nil {
 				resolve = net.DefaultResolver.LookupIPAddr
 			}
+			if total <= 0 {
+				total = 3 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(parent, total)
+			defer cancel()
 			ips, err := resolve(ctx, host)
 			if err != nil || len(ips) == 0 {
 				result := unknownRegion()

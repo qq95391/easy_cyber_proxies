@@ -50,6 +50,10 @@ func Build(cfg *config.Config) (option.Options, error) {
 		} else {
 			defer geoLookup.Close()
 			log.Printf("✅ GeoIP database loaded: %s", cfg.GeoIP.DatabasePath)
+			if servers := cfg.GeoIP.DNSServers(); len(servers) > 0 {
+				geoLookup.SetDNS(geoip.DNSConfig{Servers: servers})
+				log.Printf("🌐 GeoIP region DNS: %s", strings.Join(servers, ", "))
+			}
 		}
 	}
 

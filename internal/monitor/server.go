@@ -752,6 +752,17 @@ func writeSSE(w http.ResponseWriter, data []byte) error {
 	return controller.Flush()
 }
 
+// splitCSVList splits a comma/space separated list and drops empty entries.
+func splitCSVList(value string) []string {
+	return strings.FieldsFunc(value, func(r rune) bool {
+		switch r {
+		case ',', ';', ' ', '\t', '\n', '\r':
+			return true
+		}
+		return false
+	})
+}
+
 func writeJSON(w http.ResponseWriter, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
@@ -1131,6 +1142,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				"port":                 cfg.GeoIP.Port,
 				"auto_update_enabled":  cfg.GeoIP.AutoUpdateEnabled,
 				"auto_update_interval": cfg.GeoIP.AutoUpdateInterval.String(),
+				"dns_server":           cfg.GeoIP.DNSServer,
+				"dns_port":             cfg.GeoIP.DNSPortOrDefault(),
+				"dns_fallback":         strings.Join(cfg.GeoIP.DNSFallback, ", "),
 			}
 		}
 		writeJSON(w, resp)
@@ -1194,6 +1208,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				Port               uint16 `json:"port"`
 				AutoUpdateEnabled  bool   `json:"auto_update_enabled"`
 				AutoUpdateInterval string `json:"auto_update_interval"`
+				DNSServer          string `json:"dns_server"`
+				DNSPort            uint16 `json:"dns_port"`
+				DNSFallback        string `json:"dns_fallback"`
 			} `json:"geoip"`
 		}
 		if err := decodeManagementJSON(w, r, 1<<20, &req); err != nil {
@@ -1406,6 +1423,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			candidate.GeoIP.Listen = req.GeoIP.Listen
 			candidate.GeoIP.Port = req.GeoIP.Port
 			candidate.GeoIP.AutoUpdateEnabled = req.GeoIP.AutoUpdateEnabled
+			candidate.GeoIP.DNSServer = strings.TrimSpace(req.GeoIP.DNSServer)
+			candidate.GeoIP.DNSPort = req.GeoIP.DNSPort
+			candidate.GeoIP.DNSFallback = splitCSVList(req.GeoIP.DNSFallback)
 			if geoUpdateInterval > 0 {
 				candidate.GeoIP.AutoUpdateInterval = geoUpdateInterval
 			} else if candidate.GeoIP.AutoUpdateInterval <= 0 {

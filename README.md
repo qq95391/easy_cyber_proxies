@@ -151,6 +151,7 @@ node --test scripts/test-ui.mjs    # 前端 fixture
 - 分桶：`JP / KR / US / HK / TW / SG` 单列，`CN` 单列，其余已解析国家统一为 `overseas`（境外）；**无法判定**归入 `other`，界面显示「未知」。
 - 归入「未知」的情况：`geoip.enabled: false`、数据库缺失或下载失败、域名解析失败/超时、内网或保留地址、`ssr://`（解析器不支持）。
 - 开启 `geoip.enabled` 后，`cn` 与 `overseas` 同时作为分区路由目标：HTTP 路径 `/cn/`、`/overseas/` 或请求头 `X-Easyproxy-Region`，与 `/jp/` 等一致。
+- **地域解析默认使用系统 DNS**（Docker 内通常是 `127.0.0.11` 内嵌解析器）。可用 `geoip.dns_server` / `geoip.dns_port` / `geoip.dns_fallback` 指定自己的解析器：只接受 IP（可带端口），主服务器失败后按顺序尝试备用服务器，全部失败时该节点按「未知」处理（失败结果负缓存 1 分钟）。该设置**只影响地域标签**，节点连接、订阅与测绘抓取仍使用系统 DNS。
 - 注意：域名指向 CDN 时，地域跟随**解析到的 IP**，可能与节点实际出口国家不同。
 
 ### 扩展来源与验证（`extension`）

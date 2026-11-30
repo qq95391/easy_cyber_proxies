@@ -66,6 +66,71 @@ type GeoIPConfig struct {
 	Port               uint16        `yaml:"port"`                 // GeoIP 路由监听端口，默认 1221
 	AutoUpdateEnabled  bool          `yaml:"auto_update_enabled"`  // 是否启用自动更新数据库
 	AutoUpdateInterval time.Duration `yaml:"auto_update_interval"` // 自动更新间隔，默认 24 小时
+	// DNSServer / DNSPort / DNSFallback configure the resolver used only for
+	// GeoIP region lookups of domain-based nodes. An empty server keeps the
+	// system resolver. Entries may be a bare IP or "ip:port"; fallbacks are
+	// tried in order after the primary.
+	DNSServer   string   `yaml:"dns_server,omitempty"`
+	DNSPort     uint16   `yaml:"dns_port,omitempty"`
+	DNSFallback []string `yaml:"dns_fallback,omitempty"`
+}
+
+// DefaultGeoIPDNSPort is used when geoip.dns_port is omitted.
+const DefaultGeoIPDNSPort = 53
+
+// DNSPortOrDefault returns the configured region-lookup DNS port.
+func (g GeoIPConfig) DNSPortOrDefault() int {
+	if g.DNSPort == 0 {
+		return DefaultGeoIPDNSPort
+	}
+	return int(g.DNSPort)
+}
+
+// DNSServers returns the primary and fallback DNS servers normalized to
+// host:port. An empty result means "use the system resolver".
+func (g GeoIPConfig) DNSServers() []string {
+	port := strconv.Itoa(g.DNSPortOrDefault())
+	out := make([]string, 0, 1+len(g.DNSFallback))
+	add := func(host string) {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			return
+		}
+		if _, _, err := net.SplitHostPort(host); err == nil {
+			out = append(out, host)
+			return
+		}
+		out = append(out, net.JoinHostPort(strings.Trim(host, "[]"), port))
+	}
+	add(g.DNSServer)
+	for _, fallback := range g.DNSFallback {
+		add(fallback)
+	}
+	return out
+}
+
+// ValidateDNS rejects DNS server entries that are neither an IP nor a
+// host:port pair. Hostnames are rejected on purpose: resolving the resolver
+// itself would fall back to the system DNS this setting replaces.
+func (g GeoIPConfig) ValidateDNS() error {
+	entries := append([]string{g.DNSServer}, g.DNSFallback...)
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		host := entry
+		if h, port, err := net.SplitHostPort(entry); err == nil {
+			host = h
+			if n, convErr := strconv.Atoi(port); convErr != nil || n < 1 || n > 65535 {
+				return fmt.Errorf("geoip.dns_server / geoip.dns_fallback 端口必须在 1-65535 之间，收到 %q", entry)
+			}
+		}
+		if net.ParseIP(strings.Trim(host, "[]")) == nil {
+			return fmt.Errorf("geoip.dns_server / geoip.dns_fallback 必须是 IP 地址（可带端口），收到 %q", entry)
+		}
+	}
+	return nil
 }
 
 // ListenerConfig defines how the HTTP/SOCKS5 mixed proxy should listen for clients.

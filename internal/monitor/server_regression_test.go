@@ -159,6 +159,35 @@ func TestSettingsProbeActiveLimitRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSettingsGeoIPDNSRoundTrip(t *testing.T) {
+	cfg, _ := loadProxySettingsFixture(t)
+	s, _ := newProxySessionTestServer(t, cfg)
+	body := `{"geoip":{"enabled":true,"database_path":"./GeoLite2-Country.mmdb","listen":"","port":0,"auto_update_enabled":false,"dns_server":"223.5.5.5","dns_port":5353,"dns_fallback":"8.8.8.8, 1.1.1.1"}}`
+	if w := proxyAPIRequest(t, s, http.MethodPut, "/api/settings", body); w.Code != 200 {
+		t.Fatalf("save geoip dns: %d %s", w.Code, w.Body)
+	}
+	if cfg.GeoIP.DNSServer != "223.5.5.5" || cfg.GeoIP.DNSPort != 5353 || !reflect.DeepEqual(cfg.GeoIP.DNSFallback, []string{"8.8.8.8", "1.1.1.1"}) {
+		t.Fatalf("geoip dns not applied: %+v", cfg.GeoIP)
+	}
+	w := proxyAPIRequest(t, s, http.MethodGet, "/api/settings", "")
+	var payload struct {
+		GeoIP struct {
+			DNSServer   string `json:"dns_server"`
+			DNSPort     int    `json:"dns_port"`
+			DNSFallback string `json:"dns_fallback"`
+		} `json:"geoip"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode: %v (%s)", err, w.Body)
+	}
+	if payload.GeoIP.DNSServer != "223.5.5.5" || payload.GeoIP.DNSPort != 5353 || payload.GeoIP.DNSFallback != "8.8.8.8, 1.1.1.1" {
+		t.Fatalf("settings response lost geoip dns: %+v", payload.GeoIP)
+	}
+	if w := proxyAPIRequest(t, s, http.MethodPut, "/api/settings", `{"geoip":{"dns_server":"dns.google"}}`); w.Code != 400 {
+		t.Fatalf("non-IP dns server accepted: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestSubscriptionConfigSaveFailureDoesNotPublish(t *testing.T) {
 	cfg, path := loadProxySettingsFixture(t)
 	cfg.Subscriptions = []string{"https://old.invalid/sub"}
@@ -463,7 +492,7 @@ func TestSettingsDisabledGeoIPZeroIntervalRoundTrip(t *testing.T) {
 			}
 			if tc.status == 400 {
 				after, _ := os.ReadFile(path)
-				if string(before) != string(after) || cfg.ExternalIP != "proxy.example" || cfg.GeoIP != (config.GeoIPConfig{}) {
+				if string(before) != string(after) || cfg.ExternalIP != "proxy.example" || !reflect.DeepEqual(cfg.GeoIP, config.GeoIPConfig{}) {
 					t.Fatal("invalid GeoIP interval altered runtime or persisted settings")
 				}
 				return

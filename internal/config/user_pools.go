@@ -132,24 +132,36 @@ func LoadUserPools() []UserPoolConfig {
 // configured as the full node set. A false matched value means no pool matched,
 // so the default (all nodes) applies.
 func MatchUserPool(baseUser string) (allow map[string]bool, poolName string, matched bool) {
+	allow, poolName, _, matched = MatchUserPoolRule(baseUser)
+	return allow, poolName, matched
+}
+
+// MatchUserPoolRule is MatchUserPool plus the pool's fallback policy
+// ("none", "default_pool" or "direct") for when every node in the pool is
+// unavailable.
+func MatchUserPoolRule(baseUser string) (allow map[string]bool, poolName, fallback string, matched bool) {
 	baseUser = strings.TrimSpace(baseUser)
 	if baseUser == "" {
-		return nil, "", false
+		return nil, "", "", false
 	}
 	for _, p := range LoadUserPools() {
 		for _, u := range p.Users {
 			if u != baseUser {
 				continue
 			}
+			policy := p.Fallback
+			if policy == "" {
+				policy = "none"
+			}
 			if len(p.Nodes) == 0 {
-				return nil, p.Name, true
+				return nil, p.Name, policy, true
 			}
 			allow = make(map[string]bool, len(p.Nodes))
 			for _, tag := range p.Nodes {
 				allow[tag] = true
 			}
-			return allow, p.Name, true
+			return allow, p.Name, policy, true
 		}
 	}
-	return nil, "", false
+	return nil, "", "", false
 }

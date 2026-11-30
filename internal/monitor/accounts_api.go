@@ -18,9 +18,10 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, map[string]any{
-			"users": store.Users(),
-			"pools": store.Pools(),
-			"audit": store.Audit(),
+			"users":        store.Users(),
+			"pools":        store.Pools(),
+			"audit":        store.Audit(),
+			"pool_routing": s.accountsRoutingState(),
 		})
 		return
 	}
@@ -32,6 +33,36 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		s.handleAccountPools(w, r, store, parts)
 	default:
 		writeStatusJSON(w, http.StatusNotFound, map[string]any{"error": "未知资源"})
+	}
+}
+
+// accountsRoutingState reports whether account credentials and pools can take
+// effect at all. Both need the authenticated session inbound, which the builder
+// only emits when the main listener has a username and named sessions stay on.
+// Without it the entry point is sing-box's built-in (possibly anonymous) mixed
+// listener, so account rules exist on disk but never reach routing.
+func (s *Server) accountsRoutingState() map[string]any {
+	s.cfgMu.RLock()
+	listenerUser := ""
+	sessionEnabled := true
+	if s.cfgSrc != nil {
+		listenerUser = s.cfgSrc.Listener.Username
+		sessionEnabled = s.cfgSrc.Sticky.SessionRoutingEnabled()
+	}
+	s.cfgMu.RUnlock()
+	switch {
+	case listenerUser == "":
+		return map[string]any{
+			"active": false,
+			"reason": "主入口未配置用户名，当前入口是匿名代理：账号认证与分池都不会生效。请在「系统设置」为主入口设置用户名后重载。",
+		}
+	case !sessionEnabled:
+		return map[string]any{
+			"active": false,
+			"reason": "命名会话已关闭（sticky.session_enabled=false），入口退回内置 mixed 监听：账号认证与分池都不会生效。",
+		}
+	default:
+		return map[string]any{"active": true}
 	}
 }
 

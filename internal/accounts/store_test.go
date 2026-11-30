@@ -38,6 +38,13 @@ func TestCreateAuthenticateAndSessionSuffix(t *testing.T) {
 	if session, ok := store.Authenticate("wang.name.s1", "secret", true); !ok || session != "s1" {
 		t.Fatalf("session suffix failed: session=%q ok=%v", session, ok)
 	}
+	// Pool routing needs the account name, not the session-qualified username.
+	if base, session, ok := store.AuthenticateUser("wang.name.s1", "secret", true); !ok || base != "wang.name" || session != "s1" {
+		t.Fatalf("base account lookup failed: base=%q session=%q ok=%v", base, session, ok)
+	}
+	if base, session, ok := store.AuthenticateUser("wang.name", "secret", true); !ok || base != "wang.name" || session != "" {
+		t.Fatalf("exact account lookup failed: base=%q session=%q ok=%v", base, session, ok)
+	}
 	if _, ok := store.Authenticate("wang.name.s1", "secret", false); ok {
 		t.Fatal("session suffix must be rejected when session routing is disabled")
 	}

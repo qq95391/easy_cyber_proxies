@@ -145,13 +145,14 @@ func (h *Inbound) newConnection(ctx context.Context, conn net.Conn, metadata ada
 func (h *Inbound) authenticate(ctx context.Context, username, password string) (context.Context, bool) {
 	// Independent accounts take precedence and are hot-swappable: the store
 	// publishes a new snapshot on every CRUD without rebuilding this inbound.
-	if session, ok := accounts.Default().Authenticate(username, password, h.sessionEnabled); ok {
+	if baseUser, session, ok := accounts.Default().AuthenticateUser(username, password, h.sessionEnabled); ok {
 		if session != "" {
 			ctx = routing.WithSession(ctx, username)
 		} else {
 			ctx = routing.WithSession(ctx, "")
 		}
-		return auth.ContextWithUser(ctx, username), true
+		// Pool rules are keyed by the account, not the ".session" username.
+		return auth.ContextWithUser(routing.WithBaseUser(ctx, baseUser), username), true
 	}
 	// Legacy single listener credentials remain valid during migration.
 	// Exact accounts take precedence over suffix parsing if multiple users have
@@ -162,7 +163,8 @@ func (h *Inbound) authenticate(ctx context.Context, username, password string) (
 			exactMatch = true
 			_, ok := routing.VerifyProxyCredentials(user.Username, user.Password, username, password, false)
 			if ok {
-				return auth.ContextWithUser(routing.WithSession(ctx, ""), username), true
+				ctx = routing.WithBaseUser(routing.WithSession(ctx, ""), user.Username)
+				return auth.ContextWithUser(ctx, username), true
 			}
 		}
 	}
@@ -172,6 +174,7 @@ func (h *Inbound) authenticate(ctx context.Context, username, password string) (
 	for _, user := range h.users {
 		name, ok := routing.VerifyProxyCredentials(user.Username, user.Password, username, password, h.sessionEnabled)
 		if ok {
+			ctx = routing.WithBaseUser(ctx, user.Username)
 			if name != "" {
 				ctx = routing.WithSession(ctx, username)
 			}

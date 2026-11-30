@@ -118,6 +118,30 @@ func TestHTTPPerRequestSessionIsolation(t *testing.T) {
 	}
 }
 
+// A named session authenticates as "account.session". Pool rules are keyed by
+// the account, so the inbound must record the account name next to the session.
+func TestHTTPSessionRecordsBaseAccount(t *testing.T) {
+	results := make(chan [2]string, 1)
+	router := &testRouter{tcp: func(ctx context.Context, conn net.Conn, md adapter.InboundContext, onClose N.CloseHandlerFunc) {
+		defer conn.Close()
+		defer onClose(nil)
+		if req, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+			req.Body.Close()
+		}
+		results <- [2]string{md.User, routing.BaseUserFromContext(ctx)}
+		fmt.Fprint(conn, "HTTP/1.1 204 No Content\r\n\r\n")
+	}}
+	client, _ := startTestConnection(t, router, false)
+	fmt.Fprintf(client, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nProxy-Authorization: %s\r\n\r\n", basicHeader("wang.name.task_01", "secret"))
+	if _, err := http.ReadResponse(bufio.NewReader(client), nil); err != nil {
+		t.Fatal(err)
+	}
+	got := <-results
+	if got[0] != "wang.name.task_01" || got[1] != "wang.name" {
+		t.Fatalf("routed identity = %v, want [wang.name.task_01 wang.name]", got)
+	}
+}
+
 func TestHTTPAuthenticationRejectedWithoutLeakingCredentials(t *testing.T) {
 	for i, header := range []string{
 		"", basicHeader("wang.name.xyz", "incorrect"), basicHeader("wang.name.", "secret"),

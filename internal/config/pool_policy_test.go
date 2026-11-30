@@ -52,3 +52,26 @@ func TestFallbackNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchUserPoolRuleReportsFallback(t *testing.T) {
+	SetUserPools(nil)
+	t.Cleanup(func() { SetUserPools(nil) })
+	SetUserPools([]UserPoolConfig{
+		{Name: "A", Users: []string{"alice"}, Nodes: []string{"n1", "n2"}, Fallback: "default_pool"},
+	})
+
+	allow, name, fallback, matched := MatchUserPoolRule("alice")
+	if !matched || name != "A" || fallback != "default_pool" {
+		t.Fatalf("rule = (%v, %q, %q, %v)", allow, name, fallback, matched)
+	}
+	if !allow["n1"] || !allow["n2"] || len(allow) != 2 {
+		t.Fatalf("allowlist = %v", allow)
+	}
+	// MatchUserPool keeps its documented three-value contract.
+	if _, legacyName, legacyMatched := MatchUserPool("alice"); !legacyMatched || legacyName != "A" {
+		t.Fatalf("MatchUserPool = (%q, %v)", legacyName, legacyMatched)
+	}
+	if _, _, _, ok := MatchUserPoolRule("bob"); ok {
+		t.Fatal("unmatched user must not match a pool")
+	}
+}

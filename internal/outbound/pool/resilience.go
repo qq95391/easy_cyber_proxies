@@ -149,6 +149,31 @@ func isBreakerRejection(err error) bool {
 	return errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests)
 }
 
+// dialDirect is the per-pool "direct" fallback: dial the destination from the
+// host itself, bypassing every upstream node. It deliberately honours the same
+// per-dial deadline as node dials so a stalled fallback cannot outlive the
+// switch budget.
+func (p *poolOutbound) dialDirect(ctx context.Context, network string, destination metadata.Socksaddr) (net.Conn, error) {
+	dialCtx := ctx
+	if p.options.DialTimeout > 0 {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, p.options.DialTimeout)
+		defer cancel()
+	}
+	var dialer net.Dialer
+	return dialer.DialContext(dialCtx, network, destination.String())
+}
+
+// listenPacketDirect is the UDP counterpart of dialDirect.
+func (p *poolOutbound) listenPacketDirect(ctx context.Context, destination metadata.Socksaddr) (net.PacketConn, error) {
+	network, address := "udp4", "0.0.0.0:0"
+	if destination.IsIPv6() {
+		network, address = "udp6", "[::]:0"
+	}
+	var listenConfig net.ListenConfig
+	return listenConfig.ListenPacket(ctx, network, address)
+}
+
 func stateLabel(state gobreaker.State) string {
 	switch state {
 	case gobreaker.StateClosed:

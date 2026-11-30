@@ -204,23 +204,31 @@ func (s *Store) userPools() []config.UserPoolConfig {
 // Authenticate verifies credentials against the runtime snapshot. It supports
 // username.session routing and never discloses credential values in errors.
 func (s *Store) Authenticate(input, password string, sessionEnabled bool) (string, bool) {
+	_, session, ok := s.AuthenticateUser(input, password, sessionEnabled)
+	return session, ok
+}
+
+// AuthenticateUser is Authenticate plus the matched account name. Routing needs
+// the account name because a session request authenticates as "account.session"
+// while pool rules are keyed by the account alone.
+func (s *Store) AuthenticateUser(input, password string, sessionEnabled bool) (baseUser, session string, ok bool) {
 	snap := s.snap.Load()
 	if snap == nil {
-		return "", false
+		return "", "", false
 	}
-	if e, ok := snap.users[input]; ok {
-		return "", s.verify(e, password)
+	if entry, found := snap.users[input]; found {
+		return input, "", s.verify(entry, password)
 	}
 	for _, name := range snap.names {
-		session, ok := routing.ParseUsername(name, input)
-		if !ok || (session != "" && !sessionEnabled) {
+		parsed, matched := routing.ParseUsername(name, input)
+		if !matched || (parsed != "" && !sessionEnabled) {
 			continue
 		}
 		if s.verify(snap.users[name], password) {
-			return session, true
+			return name, parsed, true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 func (s *Store) verify(e *entry, password string) bool {

@@ -4,6 +4,7 @@ import "context"
 
 type storeContextKey struct{}
 type sessionContextKey struct{}
+type baseUserContextKey struct{}
 
 // WithStore shares named-session bindings across outbound/config reloads.
 func WithStore(ctx context.Context, store *Store) context.Context {
@@ -24,4 +25,21 @@ func WithSession(ctx context.Context, key string) context.Context {
 func SessionFromContext(ctx context.Context) string {
 	key, _ := ctx.Value(sessionContextKey{}).(string)
 	return key
+}
+
+// WithBaseUser records the account name a proxy username belongs to. Session
+// requests authenticate as "account.session", so pool lookup must use the
+// account name rather than the session-qualified username.
+func WithBaseUser(ctx context.Context, base string) context.Context {
+	if base == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, baseUserContextKey{}, base)
+}
+
+// BaseUserFromContext returns the account name behind the proxy username, or
+// "" when the inbound did not record one.
+func BaseUserFromContext(ctx context.Context) string {
+	base, _ := ctx.Value(baseUserContextKey{}).(string)
+	return base
 }

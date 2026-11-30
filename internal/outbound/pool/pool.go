@@ -41,7 +41,18 @@ const (
 	modeRandom     = "random"
 	modeBalance    = "balance"
 	modeLatency    = "latency"
+
+	// poolFallback* mirror the per-pool fallback policy configured for a user
+	// pool and apply only after every node in that pool is unavailable. An
+	// unknown/empty policy keeps the fail-closed behaviour.
+	poolFallbackDefaultPool = "default_pool"
+	poolFallbackDirect      = "direct"
+	// directNodeTag labels access-log entries for direct fallback dials.
+	directNodeTag = "direct"
 )
+
+// errPoolDirectFallback asks the caller to dial without an upstream node.
+var errPoolDirectFallback = errors.New("user pool exhausted: direct fallback")
 
 // Options controls pool outbound behaviour.
 type Options struct {
@@ -399,6 +410,18 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 			member, err = p.pickMemberFiltered(network, tried, stickyKey, baseUser)
 		}
 		if err != nil {
+			// The user pool is exhausted and its fallback policy is "direct":
+			// bypass every node instead of reporting the pool as unreachable.
+			if errors.Is(err, errPoolDirectFallback) {
+				conn, dialErr := p.dialDirect(ctx, network, destination)
+				if dialErr != nil {
+					accessNode, accessResult, accessAttempt = directNodeTag, "failed", attempt
+					metrics.Default().IncClientVisibleFailure()
+					return nil, fmt.Errorf("direct fallback failed: %w", dialErr)
+				}
+				accessNode, accessResult, accessAttempt = directNodeTag, "ok", attempt
+				return conn, nil
+			}
 			// All nodes are temporarily unavailable. Wait inside the switch
 			// budget for a cooldown to expire or a half-open probe to recover a
 			// node, rather than failing the caller immediately.
@@ -537,6 +560,13 @@ func (p *poolOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr
 			member, err = p.pickMemberFiltered(N.NetworkUDP, tried, stickyKey, baseUser)
 		}
 		if err != nil {
+			if errors.Is(err, errPoolDirectFallback) {
+				conn, listenErr := p.listenPacketDirect(ctx, destination)
+				if listenErr != nil {
+					return nil, fmt.Errorf("direct fallback failed: %w", listenErr)
+				}
+				return conn, nil
+			}
 			if lastErr != nil {
 				return nil, fmt.Errorf("%w (after %d attempt(s); last: %v)", err, attempt-1, lastErr)
 			}
@@ -665,7 +695,7 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 	now := time.Now()
 	// A matched user pool restricts selection to its explicit node tags. An
 	// unmatched user (or a pool with no nodes) uses the default pool: all nodes.
-	allow, poolName, matched := config.MatchUserPool(baseUser)
+	allow, poolName, poolFallback, matched := config.MatchUserPoolRule(baseUser)
 	allowed := func(member *memberState) bool {
 		return !matched || allow == nil || allow[member.tag]
 	}
@@ -708,18 +738,35 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 
 	// Apply the user pool before the "no healthy proxy" check so a pool whose
 	// nodes are all unavailable reports a precise error instead of silently
-	// borrowing a node from another pool.
+	// borrowing a node from another pool. The pool's own fallback policy decides
+	// what happens once its nodes are exhausted:
+	//   none         -> report the pool (default, fail closed)
+	//   default_pool -> borrow any healthy node
+	//   direct       -> dial without an upstream node
+	if matched && poolFallback == poolFallbackDirect && len(candidates) == 0 {
+		p.putCandidateBuffer(candidates)
+		return nil, errPoolDirectFallback
+	}
 	if matched && allow != nil && len(candidates) > 0 {
-		filtered := candidates[:0]
+		filtered := make([]*memberState, 0, len(candidates))
 		for _, m := range candidates {
 			if allow[m.tag] {
 				filtered = append(filtered, m)
 			}
 		}
-		candidates = filtered
-		if len(candidates) == 0 {
-			p.putCandidateBuffer(candidates)
-			return nil, E.New("user pool \"", poolName, "\" has no available member")
+		if len(filtered) == 0 {
+			switch poolFallback {
+			case poolFallbackDefaultPool:
+				p.logger.Debug("user pool ", poolName, " has no available member, falling back to the default pool")
+			case poolFallbackDirect:
+				p.putCandidateBuffer(candidates)
+				return nil, errPoolDirectFallback
+			default:
+				p.putCandidateBuffer(candidates)
+				return nil, E.New("user pool \"", poolName, "\" has no available member")
+			}
+		} else {
+			candidates = filtered
 		}
 	}
 
@@ -859,6 +906,13 @@ func (p *poolOutbound) stickyKeyFromCtx(ctx context.Context) string {
 // The session key is the full username, so trimming it is unambiguous even when
 // the base username itself contains dots (e.g. "wang.name").
 func baseUsernameFromCtx(ctx context.Context) string {
+	// The inbound records the authenticated account explicitly; prefer it so a
+	// named session ("wang.name.s1") still resolves to its account's pool. The
+	// fallback below cannot derive the base when the session key is the full
+	// username, which is what the inbound stores.
+	if base := routing.BaseUserFromContext(ctx); base != "" {
+		return base
+	}
 	md := adapter.ContextFrom(ctx)
 	if md == nil {
 		return ""
@@ -1275,12 +1329,16 @@ func (p *poolOutbound) incActive(member *memberState) {
 	if member.shared != nil {
 		member.shared.incActive()
 	}
+	// Feed the process-wide gauge so background verification and health sweeps
+	// can yield while client traffic is in flight.
+	metrics.IncActiveConnection()
 }
 
 func (p *poolOutbound) decActive(member *memberState) {
 	if member.shared != nil {
 		member.shared.decActive()
 	}
+	metrics.DecActiveConnection()
 }
 
 func (p *poolOutbound) getCandidateBuffer() []*memberState {

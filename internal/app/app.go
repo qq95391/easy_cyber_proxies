@@ -36,14 +36,30 @@ func Run(ctx context.Context, cfg *config.Config) error {
 			fmt.Printf("[quality] load failed: %v\n", err)
 		}
 	}
-	// Build extension sources before the first sing-box build so freshly
-	// collected nodes are included in the initial runtime configuration.
+	// Load extension nodes from the verified on-disk cache so the first build can
+	// start immediately; collection and verification continue in the background
+	// (extMgr.Start) and hot-reload the runtime when they finish. This keeps the
+	// management UI and proxy listeners independent of upstream latency.
 	extMgr := ext.New(cfg)
 	if extMgr.Enabled() {
 		if extNodes, err := extMgr.InitialNodes(ctx); err != nil {
 			fmt.Printf("[extension] initial fetch: %v\n", err)
 		} else if len(extNodes) > 0 {
 			cfg.Nodes = append(cfg.Nodes, extNodes...)
+		}
+		// A cold start with no node at all cannot build the runtime. Bound the
+		// wait: anything verified within the budget is enough to boot, and the
+		// background round keeps working on the rest.
+		if len(cfg.Nodes) == 0 {
+			bootstrapCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			bootstrapNodes, bootstrapErr := extMgr.Bootstrap(bootstrapCtx)
+			cancel()
+			if bootstrapErr != nil {
+				fmt.Printf("[extension] cold-start bootstrap: %v\n", bootstrapErr)
+			}
+			if len(bootstrapNodes) > 0 {
+				cfg.Nodes = append(cfg.Nodes, bootstrapNodes...)
+			}
 		}
 	}
 	// Load independent accounts before the first sing-box build so their pool
@@ -71,6 +87,7 @@ func Run(ctx context.Context, cfg *config.Config) error {
 		ProxyPassword:    proxyPassword,
 		ExternalIP:       cfg.ExternalIP,
 		ProbeConcurrency: cfg.ProbeConcurrencyOrDefault(),
+		ProbeActiveLimit: cfg.ProbeActiveLimitOrDefault(),
 	}
 	if extMgr.Enabled() {
 		// Inject before Start(): the box manager may block waiting for its

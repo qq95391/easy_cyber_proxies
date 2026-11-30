@@ -166,28 +166,37 @@ func cachePathOf(ext config.ExtensionConfig) string {
 
 func (o *Orchestrator) cachePath() string { return cachePathOf(o.parts().ext) }
 
-// InitialNodes is called before boxmgr starts, so extension nodes can be
-// included in the very first runtime build. On a cold/failed fetch it falls
-// back to the on-disk cache.
-func (o *Orchestrator) InitialNodes(ctx context.Context) ([]config.NodeConfig, error) {
+// InitialNodes loads the on-disk cache so the first runtime build can start
+// immediately. Collection and verification run in the background after startup
+// (see Start) and hot-reload the result, so a slow or unreachable upstream can
+// no longer delay the proxy listeners or the management UI.
+func (o *Orchestrator) InitialNodes(_ context.Context) ([]config.NodeConfig, error) {
 	if !o.parts().ext.Enabled {
 		return nil, nil
 	}
-	nodes, err := o.refresh(ctx, nil)
-	if len(nodes) > 0 {
-		return nodes, nil
-	}
-	cached, cacheErr := o.loadCache()
-	if cacheErr == nil && len(cached) > 0 {
-		o.mu.Lock()
-		o.admitted = append([]config.NodeConfig(nil), cached...)
-		o.mu.Unlock()
-		return cached, nil
-	}
+	cached, err := o.loadCache()
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	return nil, nil
+	if len(cached) == 0 {
+		return nil, nil
+	}
+	o.mu.Lock()
+	o.admitted = append([]config.NodeConfig(nil), cached...)
+	o.mu.Unlock()
+	log.Printf("[extension] startup uses %d cached node(s); collection and verification run in background", len(cached))
+	return cached, nil
+}
+
+// Bootstrap performs one collection round and returns its admitted nodes. It is
+// only used for a cold start that has no node at all, where the runtime build
+// would otherwise fail before the management UI can come up. Callers must bound
+// it with a context deadline.
+func (o *Orchestrator) Bootstrap(ctx context.Context) ([]config.NodeConfig, error) {
+	return o.refreshInternal(ctx, nil, true)
 }
 
 // Start launches per-source scheduling and periodic rechecks.
@@ -230,9 +239,23 @@ func (o *Orchestrator) Stop() {
 
 func (o *Orchestrator) loop() {
 	defer o.wg.Done()
+	// The first collection round runs right away: startup already returned the
+	// cached nodes, and the freshly verified result hot-reloads the runtime when
+	// it finishes. It is never allowed to block process startup. Skip it when a
+	// cold-start bootstrap just completed so the same work is not repeated.
+	o.mu.RLock()
+	justRefreshed := !o.lastRefresh.IsZero() && time.Since(o.lastRefresh) < time.Minute
+	o.mu.RUnlock()
+	if !justRefreshed {
+		if _, err := o.refresh(o.ctx, nil); err != nil {
+			log.Printf("[extension] initial refresh: %v", err)
+		}
+	}
 	scheduler := time.NewTicker(time.Minute)
 	defer scheduler.Stop()
-	var lastRecheck time.Time
+	// Count the recheck interval from the completed startup round so the set is
+	// not immediately re-verified right after the initial pass.
+	lastRecheck := time.Now()
 	for {
 		select {
 		case <-o.ctx.Done():
@@ -246,8 +269,12 @@ func (o *Orchestrator) loop() {
 			if p.ext.Verification.Enabled {
 				interval := config.ParseDuration(p.ext.Verification.RecheckInterval, 10*time.Minute)
 				if time.Since(lastRecheck) >= interval {
-					o.recheck(o.ctx)
-					lastRecheck = time.Now()
+					// Only restart the timer when the round actually ran: a round
+					// deferred by the load gate must retry on the next tick instead
+					// of waiting a whole recheck interval.
+					if o.recheck(o.ctx) {
+						lastRecheck = time.Now()
+					}
 				}
 			}
 		}

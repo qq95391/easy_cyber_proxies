@@ -257,3 +257,29 @@ test('dashboard delete, diagnostics detail and direct warning',async()=>{
  assert.ok(body.includes('debugDetail0'),'diagnostics detail row missing');
  assert.ok(body.includes('未严格验证'),'unverified hint missing');
 });
+
+test('diagnostics prefer persisted strict verification over extension results',async()=>{
+ const f=await fixture();
+ const strict={score:88,grade:'A',exit_ip:'203.0.113.9',direct_ip:'198.51.100.2',region:'JP',latency_ms:120,total_ms:400,speed_bps:1024,anonymity:'elite',dns_leak_risk:false,genuine:true,mitm_suspected:false,checks:{direct_ip:true},checked_at:'2026-11-30T12:00:00Z'};
+ f.run(`extStatusCache={results:[
+   {node:'shared',score:11,grade:'D',exit_ip:'10.0.0.1',checks:{},checked_at:'2026-11-29T00:00:00Z'},
+   {node:'ext-only',score:55,grade:'C',exit_ip:'10.0.0.2',checks:{},checked_at:'2026-11-29T00:00:00Z'}
+ ]};
+ window._debugNodes=[
+   {name:'shared',tag:'t1',success_count:1,failure_count:0,timeline:[],quality:{score:88,grade:'A',checked_at:'2026-11-30T12:00:00Z',result:${JSON.stringify(strict)}}},
+   {name:'ext-only',tag:'t2',success_count:0,failure_count:0,timeline:[]},
+   {name:'plain',tag:'t3',success_count:0,failure_count:0,timeline:[]}
+ ]; renderDebugNodes(); renderStrictQuality();`);
+ const body=f.element('debugNodesTableBody').innerHTML;
+ const strictRow=(body.match(/debugDetail0[\s\S]*?<\/tr>/)||[''])[0];
+ assert.ok(strictRow.includes('203.0.113.9'),'strict exit IP missing from detail');
+ assert.ok(strictRow.includes('严格验证'),'strict source label missing');
+ assert.ok(!strictRow.includes('10.0.0.1'),'extension result must not override strict result');
+ assert.ok(body.includes('扩展候选验证'),'extension fallback label missing');
+ assert.ok(body.includes('未严格验证'),'plain node hint missing');
+ const stats=f.element('extQualityStats').innerHTML;
+ assert.match(stats,/严格验证节点/);
+ assert.match(stats,/最近验证/);
+ assert.match(stats,/2026-11-30/);
+});
+

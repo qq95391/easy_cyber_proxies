@@ -1013,7 +1013,7 @@
 
         <!-- 验证质量分布：与「节点质量分析」同页，都是节点质量维度 -->
         <div class="panel" style="margin-bottom: 16px;">
-          <div class="panel-header"><div class="panel-title">代理验证质量分布</div><span class="form-help">出口 IP / 匿名度 / 评分</span></div>
+          <div class="panel-header"><div class="panel-title">严格验证质量分布</div><span class="form-help">仅统计人工触发的严格验证</span></div>
           <div style="padding: 16px;"><div class="ext-stat-strip" id="extQualityStats"></div></div>
         </div>
 
@@ -3048,7 +3048,7 @@
         document.getElementById('debugTotalSuccess').textContent = d.total_success||0;
         document.getElementById('debugSuccessRate').textContent = (d.success_rate||0).toFixed(1)+'%';
         window._debugNodes=d.nodes || []; debugSuccessRate=d.success_rate || 0;
-        renderDebugNodes(); updateDebugCharts(debugSuccessRate);
+        renderDebugNodes(); renderStrictQuality(); updateDebugCharts(debugSuccessRate);
       } catch(e){ showToast(e.message || '请求失败，请重试','error'); }
     }
     function renderDebugNodes(resetLimit=false) {
@@ -3075,21 +3075,29 @@
     function showMoreDebugNodes() { debugRenderLimit+=300; renderDebugNodes(); }
 
     function debugQualityFor(n) {
+      // 严格验证结果由 /api/debug 挂在节点上（持久化于 data/node_quality.json）。
+      const record = n && n.quality;
+      if (record && record.result) return {result: record.result, source: 'strict'};
+      // 扩展抓取流水线的候选验证结果，不是严格验证；仅在没有严格验证结果时回退展示。
       const status = (typeof extStatusCache !== 'undefined' && extStatusCache) ? extStatusCache : null;
       const results = (status && status.results) || [];
       const name = n.name || n.tag;
-      return results.find(r => r.node === name || r.node === n.tag) || null;
+      const hit = results.find(r => r.node === name || r.node === n.tag);
+      return hit ? {result: hit, source: 'ext'} : null;
     }
     function debugQualityDetail(n, idx) {
-      const q = debugQualityFor(n);
+      const entry = debugQualityFor(n);
       const action = `<button class="btn btn-sm" onclick="event.stopPropagation(); verifyNodeQuality('${escapeAttrJs(n.name || n.tag)}')">严格验证</button>`;
-      if (!q) {
+      if (!entry) {
         return `<tr id="debugDetail${idx}" hidden><td colspan="5" class="form-help">未严格验证（仅健康探测）。${action}</td></tr>`;
       }
+      const q = entry.result;
+      const sourceLabel = entry.source === 'strict' ? '严格验证' : '扩展候选验证（非严格验证）';
+      const skipped = q.skipped ? `<br/>已跳过：${escapeHtml(q.skipped)}` : '';
       const checks = Object.entries(q.checks || {}).map(([k, v]) => `${k}=${v ? '✓' : '✗'}`).join(' ');
       const reasons = [].concat(q.genuine_reasons || [], q.mitm_reasons || []).join('; ');
       return `<tr id="debugDetail${idx}" hidden><td colspan="5" class="form-help" style="line-height:1.9">
-        分数 <strong>${q.score}</strong>（${escapeHtml(q.grade || '-')}）· 出口 ${escapeHtml(q.exit_ip || '-')} · 直连 ${escapeHtml(q.direct_ip || '-')} · 地区 ${escapeHtml(q.region || '-')} · 延迟 ${q.latency_ms || 0}ms · 总耗时 ${q.total_ms || 0}ms · 带宽 ${q.speed_bps || 0} B/s · 匿名 ${escapeHtml(q.anonymity || '-')} · DNS 泄漏 ${q.dns_leak_risk ? '是' : '否'} · 真实性 ${q.genuine ? '通过' : '未通过'} · MITM ${q.mitm_suspected ? '疑似' : '未发现'} · 检查于 ${escapeHtml(q.checked_at || '-')} ${action}<br/>
+        分数 <strong>${q.score}</strong>（${escapeHtml(q.grade || '-')}）· 出口 ${escapeHtml(q.exit_ip || '-')} · 直连 ${escapeHtml(q.direct_ip || '-')} · 地区 ${escapeHtml(q.region || '-')} · 延迟 ${q.latency_ms || 0}ms · 总耗时 ${q.total_ms || 0}ms · 带宽 ${q.speed_bps || 0} B/s · 匿名 ${escapeHtml(q.anonymity || '-')} · DNS 泄漏 ${q.dns_leak_risk ? '是' : '否'} · 真实性 ${q.genuine ? '通过' : '未通过'} · MITM ${q.mitm_suspected ? '疑似' : '未发现'} · 来源 ${sourceLabel} · 检查于 ${escapeHtml(q.checked_at || '-')} ${action}${skipped}<br/>
         ${escapeHtml(checks)}${reasons ? '<br/>原因：' + escapeHtml(reasons) : ''}
       </td></tr>`;
     }
@@ -3861,7 +3869,7 @@
         const d=await extApi('/api/ext/status');
         if(!d) return;
         extStatusCache=d;
-        renderExtSourceStats(d); renderExtQuality(d);
+        renderExtSourceStats(d); renderStrictQuality();
       }catch(e){ console.warn('[ext] status:',e.message); }
     }
 
@@ -3885,27 +3893,32 @@
       body.innerHTML=rows||'<tr><td colspan="6">暂无来源，请在「系统设置 → 节点来源」添加。</td></tr>';
     }
 
-    function renderExtQuality(d){
+    function renderStrictQuality(){
       const box=document.getElementById('extQualityStats');
       if(!box) return;
-      const rs=d.results||[];
+      const records=(window._debugNodes||[]).map(n=>n&&n.quality).filter(q=>q&&q.result);
       const grades={A:0,B:0,C:0,D:0}, anon={};
-      let lat=0,latN=0,ips=new Set(),fakes=0,mitms=0;
-      rs.forEach(r=>{
-        if(grades[r.grade]!=null) grades[r.grade]++;
+      let lat=0,latN=0,ips=new Set(),fakes=0,mitms=0,latest='';
+      records.forEach(q=>{
+        const r=q.result||{};
+        const grade=q.grade||r.grade;
+        if(grades[grade]!=null) grades[grade]++;
         anon[r.anonymity||'unknown']=(anon[r.anonymity||'unknown']||0)+1;
         if(r.latency_ms>0){lat+=r.latency_ms;latN++;}
         if(r.exit_ip) ips.add(r.exit_ip);
         if(r.genuine===false) fakes++;
         if(r.mitm_suspected) mitms++;
+        const at=q.checked_at||r.checked_at||'';
+        if(at>latest) latest=at;
       });
       const anonText=Object.keys(anon).map(k=>`${extAnonLabel(k)} ${anon[k]}`).join(' · ')||'—';
       box.innerHTML=[
-        extKV('已验证代理',rs.length), extKV('A / B 级',grades.A+grades.B,'ok'),
+        extKV('严格验证节点',records.length), extKV('A / B 级',grades.A+grades.B,'ok'),
         extKV('C 级',grades.C,'warn'), extKV('D 级',grades.D,'err'),
         extKV('平均延迟',latN?Math.round(lat/latN)+' ms':'—'), extKV('不同出口 IP',ips.size),
         extKV('匿名度分布',anonText),
-        extKV('真实性存疑',fakes,fakes?'err':'ok'), extKV('疑似 MITM',mitms,mitms?'err':'ok')
+        extKV('真实性存疑',fakes,fakes?'err':'ok'), extKV('疑似 MITM',mitms,mitms?'err':'ok'),
+        extKV('最近验证',latest||'—')
       ].join('');
     }
 

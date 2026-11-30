@@ -24,6 +24,18 @@
 
 ---
 
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [账号与分池](docs/account-pools.md) | 会话用户名如何归属分池、`none/default_pool/direct` 回落语义、生效前提与排障 |
+| [测绘抓取与验证流水线](docs/extension-pipeline.md) | 端点 `ip:port` 去重、已测节点黑名单、后台降载与活跃连接让路、启动顺序与调参 |
+| [会话路由使用指南](docs/session-routing.md) | `用户名.会话ID`、绑定生命周期、常见认证错误 |
+| [配置持久化排障](docs/troubleshooting-persistence.md) | `data/` 目录、权限与持久化问题 |
+| [发布记录](docs/releases/) | 各版本变更说明 |
+
+---
+
 ## 快速开始
 
 ### 前置条件
@@ -116,6 +128,7 @@ node --test scripts/test-ui.mjs    # 前端 fixture
 ### 会话路由与粘性
 
 - 主入口支持 `用户名.会话ID` 形式固定上游节点：`http://wang.account01:1234@host:2323`。
+- 使用独立账号时会话密码为**账号密码**，分池按**账号**归属（不是带后缀的完整用户名），详见[账号与分池](docs/account-pools.md)。
 - `sticky.session_enabled`（默认 `true`）、`session_ttl`（默认 `24h`）、`max_sessions`（默认 `10000`）。
 - `sticky.enabled` / `port` 只控制旧的「来源 IP 粘性端口」，与命名会话相互独立。
 - 已建立的连接不会迁移，已发送的请求不会因 HTTP 业务错误自动重放。
@@ -142,6 +155,7 @@ extension:
   mapping:            # 网络空间测绘：fofa / hunter / quake / 自定义 provider
     enabled: false
     interval: 6h
+    concurrency: 2    # 来源抓取并发（与 freepool 取较小值，上限 8）
     presets:
       - platform: fofa
         enabled: true
@@ -158,7 +172,7 @@ extension:
       get_path: "/get/"                    # 必须 /get/；/all/ 返回数组，当前解析器不支持
       batch: 20
 
-  verification:       # 全维度严格验证（人工触发，不自动入池）
+  verification:       # 候选验证（抓取后自动执行，按准入分数线决定是否入池）
     enabled: true
     echo_ip_url: "https://httpbin.org/ip"
     min_score: 40
@@ -180,6 +194,8 @@ extension:
     mitm:
       action: reject
 ```
+
+候选节点按**端点 `ip:port`** 归并后验证：同一端点一轮只验证一次，组内 URI 共享结论。被拒端点进入分原因黑名单（默认超时 `10m`、不可达 `6h`、低分 `1h`、硬拒 `24h`），默认落盘 `data/ext_tested.json`，重启后仍然生效。后台验证按批发送，活跃连接达到阈值时自动让路；启动时先用 `extension_nodes.txt` 缓存建面，管理面板与代理入口不再等待首轮抓取验证。参数含义、调参与排障见[测绘抓取与验证流水线](docs/extension-pipeline.md)。
 
 ### 节点来源
 
@@ -214,7 +230,7 @@ http(s)://[user:pass@]host:port#name
 | **L3 严格验证** | **人工触发** | 全维度评分（出口 IP、匿名度、真实性、MITM、延迟、带宽） | **默认只标记，不剔除** | 否 |
 
 - L3 入口：诊断分析页「验证全部」/ 节点详情「严格验证」，或 `POST /api/nodes/verify`。
-- 被拒绝的候选进入**负缓存**，TTL 内不再重拨：timeout 10 分钟、不可达 30 分钟、低分 1 小时、MITM/真实性 24 小时。
+- 自动抓取的候选按端点 `ip:port` 去重；被拒绝的端点进入**已测节点黑名单**，默认超时 10 分钟、不可达 6 小时、低分 1 小时、MITM/真实性 24 小时，并落盘 `data/ext_tested.json`，重启后仍生效。TTL 内不会重复验证；`0s` 表示该原因不拉黑。详见[测绘抓取与验证流水线](docs/extension-pipeline.md)。
 - 抓取失败的来源按 1m→2m→…→1h 指数退避重试，不会在每个调度周期重复拉取。
 - 非 HTTP/SOCKS 协议通过 per-node 端口落地后验证；未分配端口时返回 `skipped`，不会伪造结果。
 - 结果写入 `data/node_quality.json`，重启保留，可在诊断页点击行展开查看。
@@ -225,10 +241,21 @@ http(s)://[user:pass@]host:port#name
 
 - 存储：`data/accounts.json`，**凭据只存 bcrypt 哈希**，不回显、不写日志、不入导出。
 - 关系：**一用户单池**；用户不填分池则使用默认池（全部节点）。
+- 会话：`账号.会话ID` 按**账号**归属分池（不是带后缀的完整用户名），密码使用账号密码；同一账号的不同会话共享同一分池。
 - 热生效：增删改立即作用于新连接，不重建核心、不打断在途连接。
 - 字段：`username`、`password`、`display_name`、`pool`、`enabled`、`expires_at`、`max_sessions`、`max_conns`、`note`、`credential_version`。
 - 分池字段：`name`、`nodes[]`（留空 = 全部）、`fallback`（`none` / `default_pool` / `direct`）、`enabled`、`note`。
 - 删除分池前需先迁移池内用户；删除用户不影响在途连接。
+
+分池 `fallback` 只在该池**自己的节点全部不可用**时生效，平时不会跨池借节点：
+
+| 策略 | 行为 |
+|---|---|
+| `none`（默认） | 报错 `user pool "xxx" has no available member`，宁可失败也不越界 |
+| `default_pool` | 借用任意健康节点；池恢复后下一次请求自动选回池内节点 |
+| `direct` | 绕过所有节点直连，**使用宿主真实出口 IP**，仅作排障兜底 |
+
+生效前提：主入口配置了用户名、`sticky.session_enabled` 保持开启、分池处于启用状态、池内节点 tag 与实际节点一致，且客户端连接的是主入口端口。条件不满足时「用户与分池」页会给出提示。完整语义、自检步骤与排障见[账号与分池](docs/account-pools.md)。
 
 > 旧的 `pool.user_pools`（按用户名绑定节点子集、写入 `config.yaml`）**已停用**：`PUT /api/pool/user-pools` 返回 `410 Gone`，`GET` 返回空的弃用响应。请改用「用户与分池」页。
 
@@ -352,6 +379,8 @@ curl -X POST http://127.0.0.1:9091/api/reload
 4. **严格验证改为人工触发**，入池门槛仅为 `generate_204` 健康探测。
 5. **删除订阅/扩展来源的节点不持久**，下次刷新会重新出现。
 6. `pool.fallback: direct` 会使用真实出口 IP，请确认安全边界后再启用。
+7. **启动改为缓存首发**：`extension_nodes.txt` 参与首次建面，首轮抓取与验证在后台完成并热更新；首次部署且没有任何节点时最多等待 2 分钟引导轮。
+8. **后台任务默认值下调**：验证并发 6、限速 240 次/分、探测并发 8，并新增活跃连接让路；已测节点黑名单按端点落盘 `data/ext_tested.json`，默认不可达 6 小时。
 
 ---
 
@@ -360,8 +389,9 @@ curl -X POST http://127.0.0.1:9091/api/reload
 | 现象 | 常见原因 |
 |---|---|
 | 免费池节点未入池 | `extension.freepool.enabled` 或 `external_api.enabled` 为 `false`；`base_url` 写成宿主 IP（容器内应为 `http://proxy-pool:5010`）；`get_path` 写成 `/all/`（当前只支持 `/get/`）；严格验证分数未达标 |
-| 启动报 `config.nodes cannot be empty` | 没有任何可用节点，且 `pool.fallback` 不是 `direct` |
+| 启动报 `config.nodes cannot be empty` | 没有任何可用节点（无缓存、无内联/订阅），且首次引导轮 2 分钟仍未验证出节点，同时 `pool.fallback` 不是 `direct` |
 | 启动报端口分配失败 | 节点数超过 `multi_port.base_port` 起的可用端口范围 |
+| 面板秒开但入池节点很少 | 正常：扩展首轮在后台验证，完成后自动热更新；查看日志 `refresh done` 的 `admitted` 与 `/api/ext/status` |
 | 面板能打开但代理不可用 | 节点全部处于黑名单/冷却；查看 `/api/debug` 与「池内全不可用」日志 |
 | 严格验证大量 `skipped` | 非 HTTP/SOCKS 协议需要 per-node 端口，检查双栈是否正常分配端口 |
 | 订阅刷新后配置回退 | 订阅刷新会以订阅结果为准；需要固定的节点请用内联或 `nodes.txt` |

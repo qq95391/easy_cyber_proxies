@@ -142,6 +142,17 @@ node --test scripts/test-ui.mjs    # 前端 fixture
 | `management.password` | 空 | 为空则不需要登录（**生产务必设置**） |
 | `management.probe_target` | `http://cp.cloudflare.com/generate_204` | 健康探测目标 |
 
+### 地域划分（GeoIP）
+
+节点地域由 GeoLite2-Country 国家库按**服务器地址**判定，与协议无关：
+
+- 从 URI 提取 host：支持 `vless / trojan / hysteria2 / tuic / anytls / http(s) / socks5` 的 URL 形式、`vmess://` base64 JSON（`add` 字段）、`ss://` 两种写法。
+- 域名先做 DNS 解析（3 秒超时，同域名合并查询，结果缓存 15 分钟），取第一个 IP 查国家。
+- 分桶：`JP / KR / US / HK / TW / SG` 单列，`CN` 单列，其余已解析国家统一为 `overseas`（境外）；**无法判定**归入 `other`，界面显示「未知」。
+- 归入「未知」的情况：`geoip.enabled: false`、数据库缺失或下载失败、域名解析失败/超时、内网或保留地址、`ssr://`（解析器不支持）。
+- 开启 `geoip.enabled` 后，`cn` 与 `overseas` 同时作为分区路由目标：HTTP 路径 `/cn/`、`/overseas/` 或请求头 `X-Easyproxy-Region`，与 `/jp/` 等一致。
+- 注意：域名指向 CDN 时，地域跟随**解析到的 IP**，可能与节点实际出口国家不同。
+
 ### 扩展来源与验证（`extension`）
 
 默认全部关闭，需显式启用。

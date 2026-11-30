@@ -283,3 +283,23 @@ test('diagnostics prefer persisted strict verification over extension results',a
  assert.match(stats,/2026-11-30/);
 });
 
+test('region buckets and filters cover CN, overseas and unknown',async()=>{
+ const f=await fixture();
+ f.context.fixtureNodes=[
+  {tag:'cn1',name:'CN node',uri:'http://a.invalid:1',region:'cn',available:true,initial_check_done:true,last_latency_ms:10},
+  {tag:'ov1',name:'DE node',uri:'http://b.invalid:1',region:'overseas',available:true,initial_check_done:true,last_latency_ms:20},
+  {tag:'un1',name:'Unknown node',uri:'http://c.invalid:1',region:'other',available:true,initial_check_done:true,last_latency_ms:30},
+ ];
+ f.run('allNodesCache=fixtureNodes; applyNodeFilters()');
+ const body=f.element('nodesTableBody').innerHTML;
+ assert.ok(body.includes('CN'),'CN bucket missing');
+ assert.ok(body.includes('OVERSEAS'),'overseas bucket missing');
+ assert.ok(body.includes('未知'),'unknown bucket should render as 未知');
+ f.run("filterByRegion('overseas')");
+ const filtered=f.element('nodesTableBody').innerHTML;
+ assert.ok(filtered.includes('DE node') && !filtered.includes('CN node') && !filtered.includes('Unknown node'),'overseas filter mismatch');
+ for (const fragment of ['data-region="cn"','data-region="overseas"','data-region="other"','>境外<','>未知<']) {
+  assert.ok(html.includes(fragment),'missing region filter '+fragment);
+ }
+});
+

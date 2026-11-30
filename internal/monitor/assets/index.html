@@ -784,7 +784,9 @@
           <button class="region-btn" data-region="hk" onclick="filterByRegion('hk')">HK</button>
           <button class="region-btn" data-region="tw" onclick="filterByRegion('tw')">TW</button>
           <button class="region-btn" data-region="sg" onclick="filterByRegion('sg')">SG</button>
-          <button class="region-btn" data-region="other" onclick="filterByRegion('other')">其他</button>
+          <button class="region-btn" data-region="cn" onclick="filterByRegion('cn')">CN</button>
+          <button class="region-btn" data-region="overseas" onclick="filterByRegion('overseas')">境外</button>
+          <button class="region-btn" data-region="other" onclick="filterByRegion('other')">未知</button>
         </div>
 
         <div class="filter-toolbar">
@@ -1969,6 +1971,12 @@
     // 编辑时默认保留，取消勾选才会移除。
     const POOL_PICKER_RENDER_LIMIT = 200;
     const POOL_NODE_STATE_LABEL = {healthy:'健康', pending:'待检查', unavailable:'不可用', blacklisted:'已拉黑'};
+    // 地域代码来自 GeoIP 分桶：jp/kr/us/hk/tw/sg/cn/overseas，other 表示无法判定
+    // （无数据库、DNS 失败、SSR、内网地址），展示为「未知」而不是「其他」。
+    function regionLabel(code){
+      const c=String(code||'other').toLowerCase();
+      return c==='other' ? '未知' : c.toUpperCase();
+    }
     const POOL_FALLBACK_LABELS = {none:'不回落', default_pool:'回落默认池', direct:'直连'};
     let poolSelectedNodes = [];
     let poolPickerDraft = [];
@@ -2105,7 +2113,7 @@
       const meta = document.createElement('div');
       meta.className = 'pool-picker-meta';
       meta.textContent = node
-        ? `${tag} · ${String(node.region || 'other').toUpperCase()} · ${POOL_NODE_STATE_LABEL[nodeStatus(node)] || ''}${node.last_latency_ms > 0 ? ' · ' + node.last_latency_ms + 'ms' : ''}`
+        ? `${tag} · ${regionLabel(node.region)} · ${POOL_NODE_STATE_LABEL[nodeStatus(node)] || ''}${node.last_latency_ms > 0 ? ' · ' + node.last_latency_ms + 'ms' : ''}`
         : `${tag} · 当前节点列表中不存在`;
       main.appendChild(name);
       main.appendChild(meta);
@@ -2439,7 +2447,7 @@
       // 1. Region Chart Data
       const regionStats = {};
       allNodesCache.forEach(n => {
-        const r = (n.region || 'other').toUpperCase();
+        const r = regionLabel(n.region);
         if(!regionStats[r]) regionStats[r] = { total: 0, healthy: 0 };
         regionStats[r].total++;
         if(!n.blacklisted && n.initial_check_done && n.available) {
@@ -2648,7 +2656,7 @@
 
         return `<tr class="ext-row" data-node-tag="${escapeHtml(n.tag||'')}" title="点击查看节点详情与验证结果">
           <td><span class="badge ${badge}" title="${escapeHtml(n.last_error || statusText)}">${statusText}</span></td>
-          <td>${escapeHtml((n.region||'other').toUpperCase())}</td>
+          <td>${escapeHtml(regionLabel(n.region))}</td>
           <td>
             <div class="cell-trunc" style="font-weight: 500" title="${escapeHtml(n.name || n.tag)}">${escapeHtml(n.name || n.tag)}</div>
             <div class="cell-trunc" style="font-size: 11px; color: var(--text-muted)" title="${escapeHtml(n.tag)}">${escapeHtml(n.tag)}</div>
@@ -3809,7 +3817,7 @@
       const grid=document.getElementById('extNodeDetailGrid');
       grid.innerHTML = [
         extKV('名称',n.name||n.tag), extKV('标签 Tag',n.tag),
-        extKV('本地端口',n.port||'—'), extKV('地域',(n.region||'other').toUpperCase()),
+        extKV('本地端口',n.port||'—'), extKV('地域',regionLabel(n.region)),
         extKV('运行状态',nodeStatus(n)), extKV('最近延迟',(n.last_latency_ms>=0?n.last_latency_ms+' ms':'—')),
         extKV('来源',extSourceLabel(m.source)), extKV('来源明细',m.source_detail||'—'),
         extKV('标签',(m.tags||[]).join(', ')||'—'), extKV('验证评分',v.grade?`${v.grade} · ${v.score}`:'未验证',v.grade?extGradeClass(v.grade):''),

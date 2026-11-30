@@ -24,15 +24,19 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-// Region codes
+// Region codes. RegionOther is the "unknown" bucket: it is used when the
+// country cannot be determined (no database, DNS failure, SSR, private IP), not
+// for "some other country".
 const (
-	RegionJP    = "jp"
-	RegionKR    = "kr"
-	RegionUS    = "us"
-	RegionHK    = "hk"
-	RegionTW    = "tw"
-	RegionSG    = "sg"
-	RegionOther = "other"
+	RegionJP       = "jp"
+	RegionKR       = "kr"
+	RegionUS       = "us"
+	RegionHK       = "hk"
+	RegionTW       = "tw"
+	RegionSG       = "sg"
+	RegionCN       = "cn"
+	RegionOverseas = "overseas"
+	RegionOther    = "other"
 )
 
 // Default GeoIP database download URL
@@ -43,7 +47,7 @@ const (
 
 // RegionInfo contains region details
 type RegionInfo struct {
-	Code    string // "jp", "kr", "us", "hk", "tw", "other"
+	Code    string // "jp", "kr", "us", "hk", "tw", "sg", "cn", "overseas" or "other" (unknown)
 	Country string // Full country name
 	ISOCode string // ISO country code
 }
@@ -659,9 +663,13 @@ func extractSSRHost(uri string) string {
 	return ""
 }
 
-// isoCodeToRegion maps ISO country codes to our region codes
+// isoCodeToRegion maps ISO country codes to our region codes. CN gets its own
+// bucket; every other resolved country collapses into overseas so the dashboard
+// no longer mixes "unclassified country" with "lookup failed".
 func isoCodeToRegion(isoCode string) string {
-	switch strings.ToUpper(isoCode) {
+	switch strings.ToUpper(strings.TrimSpace(isoCode)) {
+	case "CN":
+		return RegionCN
 	case "JP":
 		return RegionJP
 	case "KR":
@@ -674,17 +682,19 @@ func isoCodeToRegion(isoCode string) string {
 		return RegionTW
 	case "SG":
 		return RegionSG
-	default:
+	case "":
 		return RegionOther
+	default:
+		return RegionOverseas
 	}
 }
 
-// AllRegions returns all supported region codes
+// AllRegions returns all supported region codes.
 func AllRegions() []string {
-	return []string{RegionJP, RegionKR, RegionUS, RegionHK, RegionTW, RegionSG, RegionOther}
+	return []string{RegionJP, RegionKR, RegionUS, RegionHK, RegionTW, RegionSG, RegionCN, RegionOverseas, RegionOther}
 }
 
-// RegionName returns the display name for a region code
+// RegionName returns the display name for a region code.
 func RegionName(code string) string {
 	switch code {
 	case RegionJP:
@@ -699,14 +709,18 @@ func RegionName(code string) string {
 		return "Taiwan"
 	case RegionSG:
 		return "Singapore"
+	case RegionCN:
+		return "China"
+	case RegionOverseas:
+		return "Overseas"
 	case RegionOther:
-		return "Other"
+		return "Unknown"
 	default:
 		return "Unknown"
 	}
 }
 
-// RegionEmoji returns the flag emoji for a region code
+// RegionEmoji returns the flag emoji for a region code.
 func RegionEmoji(code string) string {
 	switch code {
 	case RegionJP:
@@ -721,8 +735,12 @@ func RegionEmoji(code string) string {
 		return "🇹🇼"
 	case RegionSG:
 		return "🇸🇬"
+	case RegionCN:
+		return "🇨🇳"
+	case RegionOverseas:
+		return "🌐"
 	case RegionOther:
-		return "🌍"
+		return "❓"
 	default:
 		return "❓"
 	}

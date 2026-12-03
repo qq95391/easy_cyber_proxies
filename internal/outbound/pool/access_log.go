@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"easy_proxies/internal/logs"
 
@@ -13,6 +14,8 @@ import (
 // logAccess records one connection-level entry (Clash/Zashboard style): who
 // accessed which domain or IP through which upstream node, and the outcome.
 // Target domains are intentionally kept verbatim; credentials are never used.
+// A failure includes the sanitized reason so the console line is actionable
+// without opening the structured fields.
 func logAccess(ctx context.Context, network string, destination M.Socksaddr, node, result string, attempt int, errText string, elapsedMs float64) {
 	client, user, inbound := "", "", ""
 	if md := adapter.ContextFrom(ctx); md != nil {
@@ -28,18 +31,48 @@ func logAccess(ctx context.Context, network string, destination M.Socksaddr, nod
 		"network": network, "inbound": inbound, "attempt": attempt,
 		"result": result, "elapsed_ms": elapsedMs,
 	}
-	if errText != "" {
-		fields["error"] = logs.SanitizeError(errText)
-	}
 	level := logs.LevelInfo
 	if result != "ok" {
 		level = logs.LevelWarn
 	}
+	message := fmt.Sprintf("%s %s -> %s via %s %s", network, logValueOrDash(user), target, logValueOrDash(node), result)
+	if result != "ok" {
+		if attempt > 0 {
+			message += fmt.Sprintf(" attempt=%d", attempt)
+		}
+		message += fmt.Sprintf(" elapsed=%dms", int64(elapsedMs))
+		if errText != "" {
+			sanitized := logs.SanitizeError(errText)
+			fields["error"] = sanitized
+			message += " reason=" + truncateLogText(sanitized, 240)
+		}
+	}
 	logs.Default().Add(logs.Entry{
 		Level: level, Category: "access", Source: node,
-		Message: fmt.Sprintf("%s %s -> %s via %s %s", network, user, target, node, result),
+		Message: message,
 		Fields:  fields,
 	})
+}
+
+// logValueOrDash keeps the message readable when the user or node is unknown:
+// an empty node means the failure happened before a member was selected.
+func logValueOrDash(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
+}
+
+func truncateLogText(text string, limit int) string {
+	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r", " "), "\n", " ")
+	if limit <= 0 {
+		return text
+	}
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[:limit]) + "…"
 }
 
 func logReroute(from, to, reason, protocol string, elapsedMs float64) {

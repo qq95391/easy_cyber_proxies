@@ -45,6 +45,78 @@ func TestLogAccessRecordsTargetDomainNodeAndClient(t *testing.T) {
 	}
 }
 
+func TestLogAccessFailureWithoutSelectedNodeKeepsReason(t *testing.T) {
+	previous := logs.Default().MinLevel()
+	logs.Default().SetMinLevel(logs.LevelDebug)
+	t.Cleanup(func() { logs.Default().SetMinLevel(previous) })
+
+	logAccess(context.Background(), "tcp", M.ParseSocksaddr("203.0.113.200:443"),
+		"", "failed", 0, `user pool "fcss" has no available member`, 3)
+
+	entries := logs.Default().Query(logs.LevelDebug, "access", "203.0.113.200", 10)
+	if len(entries) != 1 {
+		t.Fatalf("expected one access entry, got %+v", entries)
+	}
+	e := entries[0]
+	if e.Source != "" {
+		t.Fatalf("no node was selected, source must stay empty: %q", e.Source)
+	}
+	if !strings.Contains(e.Message, "via - failed") {
+		t.Fatalf("message must mark the missing node: %q", e.Message)
+	}
+	if !strings.Contains(e.Message, `reason=user pool "fcss" has no available member`) {
+		t.Fatalf("message must carry the selection error: %q", e.Message)
+	}
+	if !strings.Contains(e.Message, "elapsed=3ms") {
+		t.Fatalf("message must carry elapsed time: %q", e.Message)
+	}
+	if got, _ := e.Fields["error"].(string); !strings.Contains(got, "no available member") {
+		t.Fatalf("structured error missing: %q", got)
+	}
+}
+
+func TestLogAccessTruncatesLongReasons(t *testing.T) {
+	previous := logs.Default().MinLevel()
+	logs.Default().SetMinLevel(logs.LevelDebug)
+	t.Cleanup(func() { logs.Default().SetMinLevel(previous) })
+
+	logAccess(context.Background(), "tcp", M.ParseSocksaddr("192.0.2.55:80"),
+		"node-2", "failed", 1, strings.Repeat("很长的错误", 100), 1)
+	entries := logs.Default().Query(logs.LevelDebug, "access", "192.0.2.55", 10)
+	if len(entries) != 1 {
+		t.Fatalf("expected one access entry, got %+v", entries)
+	}
+	if !strings.HasSuffix(entries[0].Message, "…") {
+		t.Fatalf("long reason must be truncated: %q", entries[0].Message)
+	}
+	if len([]rune(entries[0].Message)) > 320 {
+		t.Fatalf("message too long: %d runes", len([]rune(entries[0].Message)))
+	}
+}
+
+func TestDialContextLogsSelectionFailureWithReason(t *testing.T) {
+	previous := logs.Default().MinLevel()
+	logs.Default().SetMinLevel(logs.LevelDebug)
+	t.Cleanup(func() { logs.Default().SetMinLevel(previous) })
+
+	// An empty pool fails during member selection, before any node is chosen.
+	p := newTestPool()
+	if _, err := p.DialContext(context.Background(), "tcp", M.ParseSocksaddr("198.18.7.7:443")); err == nil {
+		t.Fatal("dial against an empty pool must fail")
+	}
+	entries := logs.Default().Query(logs.LevelDebug, "access", "198.18.7.7", 10)
+	if len(entries) != 1 {
+		t.Fatalf("expected one access entry, got %+v", entries)
+	}
+	e := entries[0]
+	if e.Source != "" {
+		t.Fatalf("source must stay empty when no member was selected: %q", e.Source)
+	}
+	if !strings.Contains(e.Message, "via - failed") || !strings.Contains(e.Message, "reason=") {
+		t.Fatalf("selection failure must carry a reason: %q", e.Message)
+	}
+}
+
 func TestLogAccessMarksFailuresAsWarnAndSanitizesErrors(t *testing.T) {
 	previous := logs.Default().MinLevel()
 	logs.Default().SetMinLevel(logs.LevelDebug)

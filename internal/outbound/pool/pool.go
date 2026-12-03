@@ -352,7 +352,7 @@ func (p *poolOutbound) initializeMembersLocked() error {
 	return nil
 }
 
-func (p *poolOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (p *poolOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (conn net.Conn, retErr error) {
 	metrics.Default().IncRequest()
 	// The switch budget bounds the whole failover loop. All re-selections must
 	// finish before the caller can observe an error.
@@ -390,8 +390,8 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 	var accessAttempt int
 	defer func() {
 		errText := ""
-		if lastErr != nil {
-			errText = lastErr.Error()
+		if retErr != nil {
+			errText = retErr.Error()
 		}
 		logAccess(ctx, network, destination, accessNode, accessResult,
 			accessAttempt, errText, float64(time.Since(accessStart).Microseconds())/1000)

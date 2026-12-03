@@ -295,14 +295,15 @@ http(s)://[user:pass@]host:port#name
 ### 日志
 
 - 控制台日志页支持**级别（DEBUG/INFO/WARN/ERROR）+ 类别 + 关键字**检索。
-- 类别：`refresh`（来源计数与准入原因）、`verify`（逐节点拒绝明细，默认 DEBUG）、`access`（访问目标）、`reroute`、`circuit`。
-- 每次刷新固定输出一行 INFO 汇总：
+- 类别：`refresh`（来源抓取结果，失败 WARN、成功明细 DEBUG）、`verify`（每轮校验汇总 INFO，逐节点准入/拒绝 DEBUG，MITM/真实性拒绝 WARN）、`access`（访问目标）、`reroute`、`circuit`。
+- 每轮抓取输出两条 INFO 汇总：
 
 ```
+[INFO][verify] verify done candidates=314 dialed=302 admitted=2 rejected=300 cached=12 elapsed=18.4s
 [INFO][refresh] refresh done candidates=314 sources=fofa:300,free:15 admitted=2 admitted_by=fofa:2,free:0 deduped=1 rejected=score_below_min:180,timeout:90,mitm:25,authenticity:17
 ```
 
-- 访问日志一条连接一行：客户端 IP、用户名/会话、目标域名或 IP:端口、协议、选中节点、结果、耗时。
+- 访问日志一条连接一行：客户端 IP、用户名/会话、目标域名或 IP:端口、协议、选中节点、结果、耗时；失败时附带 `attempt`、`elapsed` 与脱敏后的 `reason`。节点列为 `-` 表示**在选择阶段就没有选中任何节点**（用户池无可用成员、节点全部拉黑等），原因见同一行的 `reason=`。
 - 连接生命周期日志（类别 `conn`）：
   - `connection open`（DEBUG）：`conn_id`、`goroutine`、`peer`、`active`、`total`
   - `connection closed` / `connection idle`（INFO / WARN）：同上，附 `duration_ms`、`idle_ms`

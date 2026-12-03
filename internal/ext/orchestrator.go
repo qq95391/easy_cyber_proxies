@@ -506,6 +506,7 @@ func (o *Orchestrator) verifyAndFilter(ctx context.Context, nodes []config.NodeC
 	authCfg := ext.Verification.Authenticity
 	mitmCfg := ext.Verification.MITM
 	groups, admitted, reasons := o.planVerification(nodes, ext, ver, reuse, now)
+	verifyStart := time.Now()
 
 	portMap := map[string]uint16{}
 	o.mu.RLock()
@@ -586,12 +587,27 @@ func (o *Orchestrator) verifyAndFilter(ctx context.Context, nodes []config.NodeC
 				reasons[reason]++
 				// Per-node detail stays DEBUG for the shared buffer; a dedicated
 				// ring keeps it queryable through /api/ext/rejects at any log level.
+				level := logs.LevelDebug
+				if reason == "mitm" || reason == "authenticity" {
+					// Security-relevant rejects stay visible at INFO-level consoles.
+					level = logs.LevelWarn
+				}
+				logs.Default().Add(logs.Entry{
+					Level: level, Category: "verify", Source: nodeSourceShort(n),
+					Message: fmt.Sprintf("rejected %s %s reason=%s score=%d min=%d", safeNodeName(n), n.NodeKey(), reason, j.res.Score, minScore),
+					Fields: map[string]any{
+						"reason": reason, "endpoint": n.NodeKey(), "score": j.res.Score, "min_score": minScore,
+						"reachable": j.res.Reachable, "mitm": j.res.MITMSuspected, "genuine": j.res.Genuine,
+						"latency_ms": j.res.LatencyMS, "error": logs.SanitizeError(j.res.Error),
+					},
+				})
+			} else {
 				logs.Default().Add(logs.Entry{
 					Level: logs.LevelDebug, Category: "verify", Source: nodeSourceShort(n),
-					Message: fmt.Sprintf("rejected %s reason=%s", safeNodeName(n), reason),
+					Message: fmt.Sprintf("admitted %s %s score=%d grade=%s", safeNodeName(n), n.NodeKey(), j.res.Score, j.res.Grade),
 					Fields: map[string]any{
-						"reason": reason, "score": j.res.Score, "min_score": minScore,
-						"reachable": j.res.Reachable, "mitm": j.res.MITMSuspected, "genuine": j.res.Genuine,
+						"endpoint": n.NodeKey(), "score": j.res.Score, "grade": j.res.Grade,
+						"latency_ms": j.res.LatencyMS, "anonymity": j.res.Anonymity,
 					},
 				})
 			}
@@ -602,6 +618,29 @@ func (o *Orchestrator) verifyAndFilter(ctx context.Context, nodes []config.NodeC
 			blacklist.put(j.group.key, reason, ext.Verification.BlacklistTTL(reason), now)
 		}
 	}
+	rejected, cached := 0, 0
+	for reason, count := range reasons {
+		if strings.HasPrefix(reason, "cached_") {
+			cached += count
+			continue
+		}
+		if reason == "duplicate_endpoint" {
+			continue
+		}
+		rejected += count
+	}
+	elapsed := time.Since(verifyStart)
+	summary := fmt.Sprintf("verify done candidates=%d dialed=%d admitted=%d rejected=%d cached=%d elapsed=%.1fs",
+		len(nodes), len(groups), len(admitted), rejected, cached, elapsed.Seconds())
+	log.Printf("[extension] %s", summary)
+	logs.Default().Add(logs.Entry{
+		Level: logs.LevelInfo, Category: "verify", Source: "ext",
+		Message: summary,
+		Fields: map[string]any{
+			"candidates": len(nodes), "dialed": len(groups), "admitted": len(admitted),
+			"rejected": rejected, "cached": cached, "elapsed_ms": elapsed.Milliseconds(),
+		},
+	})
 	return admitted, reasons
 }
 
@@ -786,6 +825,18 @@ func (o *Orchestrator) logRefreshSummary(collection source.Collection, admitted 
 			logs.Default().Add(logs.Entry{
 				Level: logs.LevelWarn, Category: "refresh", Source: shortSource(out.Provider),
 				Message: "provider failed: " + logs.SanitizeError(out.Error),
+				Fields:  map[string]any{"provider": out.Provider, "elapsed_ms": out.ElapsedMS},
+			})
+		} else if out.Skipped {
+			logs.Default().Add(logs.Entry{
+				Level: logs.LevelDebug, Category: "refresh", Source: shortSource(out.Provider),
+				Message: fmt.Sprintf("provider skipped (not due): provider=%s", out.Provider),
+			})
+		} else {
+			logs.Default().Add(logs.Entry{
+				Level: logs.LevelDebug, Category: "refresh", Source: shortSource(out.Provider),
+				Message: fmt.Sprintf("provider fetched nodes=%d elapsed=%dms", out.Nodes, out.ElapsedMS),
+				Fields:  map[string]any{"provider": out.Provider, "nodes": out.Nodes, "elapsed_ms": out.ElapsedMS},
 			})
 		}
 	}

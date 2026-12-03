@@ -993,6 +993,26 @@ func (h *EntryHandle) SetBlacklistFn(fn func(time.Duration)) {
 	h.ref.mu.Unlock()
 }
 
+// InitialCheckDone reports whether the first health check has completed.
+func (h *EntryHandle) InitialCheckDone() bool {
+	if h == nil || h.ref == nil {
+		return false
+	}
+	h.ref.mu.RLock()
+	defer h.ref.mu.RUnlock()
+	return h.ref.initialCheckDone
+}
+
+// Available reports whether the latest probe considered the node usable.
+func (h *EntryHandle) Available() bool {
+	if h == nil || h.ref == nil {
+		return false
+	}
+	h.ref.mu.RLock()
+	defer h.ref.mu.RUnlock()
+	return h.ref.available
+}
+
 // MarkInitialCheckDone marks the initial health check as completed.
 func (h *EntryHandle) MarkInitialCheckDone(available bool) {
 	if h == nil || h.ref == nil {

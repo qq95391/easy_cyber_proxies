@@ -85,7 +85,8 @@ type Options struct {
 	SessionRouting bool
 	// SwitchBudget bounds the whole failover loop before the caller sees an error.
 	SwitchBudget time.Duration
-	// DialTimeout bounds one upstream dial; zero keeps the legacy behaviour.
+	// DialTimeout bounds one upstream dial; zero derives half of SwitchBudget
+	// (capped at 2s) so a stalled node still leaves time to reroute.
 	DialTimeout time.Duration
 	// CircuitBreaker enables per-node three-state breakers.
 	CircuitBreaker *bool
@@ -119,6 +120,16 @@ type memberState struct {
 	tag      string
 	entry    *monitor.EntryHandle
 	shared   *sharedMemberState
+	// health is the probe-derived availability used to deprioritize members
+	// without excluding them. It stays nil when the monitor is disabled.
+	health memberHealth
+}
+
+// memberHealth is implemented by the monitor entry handle. Keeping it as an
+// interface lets selection be tested without a full monitor manager.
+type memberHealth interface {
+	InitialCheckDone() bool
+	Available() bool
 }
 
 type poolOutbound struct {
@@ -336,6 +347,7 @@ func (p *poolOutbound) initializeMembersLocked() error {
 			if entry != nil {
 				state.attachEntry(entry)
 				member.entry = entry
+				member.health = entry
 				entry.SetRelease(p.makeReleaseFunc(member))
 				entry.SetBlacklistFn(p.makeBlacklistByTagFunc(member.tag))
 				if probe := p.makeProbeFunc(member); probe != nil {
@@ -354,6 +366,7 @@ func (p *poolOutbound) initializeMembersLocked() error {
 
 func (p *poolOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (conn net.Conn, retErr error) {
 	metrics.Default().IncRequest()
+	parentCtx := ctx
 	// The switch budget bounds the whole failover loop. All re-selections must
 	// finish before the caller can observe an error.
 	if budget := p.options.SwitchBudget; budget > 0 {
@@ -459,9 +472,10 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 		if dialErr != nil {
 			p.decActive(member)
 			accessNode, accessAttempt = member.tag, attempt
-			// A caller cancellation is not evidence of an unhealthy upstream.
-			if err := ctx.Err(); err != nil {
-				return nil, err
+			// Only a caller cancellation proves nothing about the upstream. A
+			// budget deadline means the node stalled and must still be recorded.
+			if parentErr := parentCtx.Err(); parentErr != nil {
+				return nil, parentErr
 			}
 			if lease != nil && pinned != "" && p.memberIdentity(member) == pinned {
 				p.recordPinFailure(member, dialErr)
@@ -482,10 +496,12 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 				p.dropFailedPin(&pinned, &tried, &maxAttempts, attempt, member, singleMember)
 			}
 			if attempt < maxAttempts {
-				p.logger.Warn("dial via ", member.tag, " failed (attempt ", attempt, "/", maxAttempts, "), retrying: ", dialErr)
 				if ctx.Err() != nil {
-					return nil, ctx.Err()
+					// The switch budget is spent: the failure is recorded, but no
+					// further node can be dialed within the caller's deadline.
+					return nil, fmt.Errorf("dial via %s exceeded switch budget: %w", member.tag, dialErr)
 				}
+				p.logger.Warn("dial via ", member.tag, " failed (attempt ", attempt, "/", maxAttempts, "), retrying: ", dialErr)
 				continue
 			}
 			break
@@ -717,6 +733,11 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 			if !allowed(member) {
 				continue
 			}
+			// A pin on a probe-degraded member falls through to the normal
+			// selection so the session can move to a usable node.
+			if memberDegraded(member) {
+				continue
+			}
 			if !tried[member.tag] && (network == "" || common.Contains(member.outbound.Network(), network)) &&
 				(member.shared == nil || !member.shared.isBlacklisted(now)) {
 				p.mu.Unlock()
@@ -775,6 +796,14 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 		return nil, E.New("no healthy proxy available")
 	}
 
+	// Deprioritize members whose probes report them unavailable. They stay in
+	// the candidate set so a probe outage cannot empty the pool.
+	allCandidates := candidates
+	if preferred, degraded := preferUsableMembers(candidates); degraded > 0 {
+		p.logger.Debug("deprioritizing ", degraded, " member(s) reported unavailable by probes")
+		candidates = preferred
+	}
+
 	// Filter out members already tried in this request.
 	if len(tried) > 0 {
 		filtered := candidates[:0]
@@ -787,6 +816,18 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 		// dial something (matches per-node single-member retry semantics).
 		if len(filtered) > 0 {
 			candidates = filtered
+		} else if len(allCandidates) > len(candidates) {
+			// Every preferred member was tried: fall back to the degraded ones
+			// instead of re-dialing a node that already failed in this request.
+			fallback := make([]*memberState, 0, len(allCandidates))
+			for _, m := range allCandidates {
+				if !tried[m.tag] {
+					fallback = append(fallback, m)
+				}
+			}
+			if len(fallback) > 0 {
+				candidates = fallback
+			}
 		}
 	}
 
@@ -834,6 +875,11 @@ func (p *poolOutbound) pickMember(network string) (*memberState, error) {
 		return nil, E.New("no healthy proxy available")
 	}
 
+	if preferred, degraded := preferUsableMembers(candidates); degraded > 0 {
+		p.logger.Debug("deprioritizing ", degraded, " member(s) reported unavailable by probes")
+		candidates = preferred
+	}
+
 	member := p.selectMember(candidates, "")
 	p.putCandidateBuffer(candidates)
 	return member, nil
@@ -857,6 +903,37 @@ func (p *poolOutbound) availableMembersLocked(now time.Time, network string, buf
 		result = append(result, member)
 	}
 	return result
+}
+
+// preferUsableMembers keeps the members whose probes consider them usable.
+// Degraded members (first check pending or the last probe failed) are removed
+// from the preferred set, but if every candidate is degraded the full set is
+// returned so a probe outage cannot take the whole pool down.
+func preferUsableMembers(candidates []*memberState) ([]*memberState, int) {
+	degraded := 0
+	for _, member := range candidates {
+		if memberDegraded(member) {
+			degraded++
+		}
+	}
+	if degraded == 0 {
+		return candidates, 0
+	}
+	preferred := make([]*memberState, 0, len(candidates)-degraded)
+	for _, member := range candidates {
+		if !memberDegraded(member) {
+			preferred = append(preferred, member)
+		}
+	}
+	if len(preferred) == 0 {
+		// Every candidate is degraded: fall back to the full set.
+		return candidates, 0
+	}
+	return preferred, degraded
+}
+
+func memberDegraded(member *memberState) bool {
+	return member.health != nil && (!member.health.InitialCheckDone() || !member.health.Available())
 }
 
 func (p *poolOutbound) releaseIfAllBlacklistedLocked(now time.Time) bool {

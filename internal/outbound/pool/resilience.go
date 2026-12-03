@@ -134,9 +134,21 @@ func (p *poolOutbound) dialMember(ctx context.Context, member *memberState, netw
 		return nil, allowErr
 	}
 	dialCtx := ctx
-	if p.options.DialTimeout > 0 {
+	dialTimeout := p.options.DialTimeout
+	if dialTimeout <= 0 && p.options.SwitchBudget > 0 {
+		// A single dial must not consume the whole failover budget: cap it so a
+		// stalled upstream leaves time for at least one reroute.
+		dialTimeout = p.options.SwitchBudget / 2
+		if dialTimeout > 2*time.Second {
+			dialTimeout = 2 * time.Second
+		}
+		if dialTimeout < 100*time.Millisecond {
+			dialTimeout = 100 * time.Millisecond
+		}
+	}
+	if dialTimeout > 0 {
 		var cancel context.CancelFunc
-		dialCtx, cancel = context.WithTimeout(ctx, p.options.DialTimeout)
+		dialCtx, cancel = context.WithTimeout(ctx, dialTimeout)
 		defer cancel()
 	}
 	conn, err := member.outbound.DialContext(dialCtx, network, destination)

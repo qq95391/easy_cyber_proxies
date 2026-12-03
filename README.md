@@ -117,13 +117,17 @@ node --test scripts/test-ui.mjs    # 前端 fixture
 | `pool.transient_cooldown` | `60s` | 超时/重置/503 的短冷却 |
 | `pool.rate_limit_cooldown` | `60s` | 429 限流的冷却 |
 | `pool.switch_budget` | `3s` | **一次请求内所有改道的总预算** |
-| `pool.dial_timeout` | 关闭 | 单次拨号超时，留空沿用调用方 context |
+| `pool.dial_timeout` | 预算的一半（≤2s） | 单次拨号超时；留空时自动取 `switch_budget/2` 且最多 2s，保证慢节点失败后仍能改道 |
 | `pool.health_interval` | `5m` | 后台 `generate_204` 探测周期 |
 | `pool.enable_circuit_breaker` | `true` | 每节点三态熔断 |
 | `pool.fallback` | `none` | 池内全不可用时：`none` / `default_pool` / `direct` |
 | `pool.blacklist_failed_pin` | `true` | 会话绑定节点拨号失败时立即拉黑 |
 
 > `fallback: direct` 会让流量**绕过代理、使用真实出口 IP**，仅在无可用节点时作为兜底。管理面板在选中该项时会显示红色警告。
+
+> `switch_budget` 是整次请求的改道总预算。单次拨号默认最多占用其一半（且不超过 2s），第一个节点卡死时仍能换到下一个节点。预算耗尽后请求返回 `dial via <node> exceeded switch budget`，该节点仍会被记为超时并进入短冷却；只有**调用方主动取消**才不会记录节点失败。日志中 `attempt=1` 且 `elapsed` 接近预算，说明首个节点拖满了预算。
+
+> 健康探测标记为不可用（`available=false`）或首次检查尚未完成的节点会**降权**：调度时排在可用节点之后，仅当全部候选都不可用时才使用；它们不会因此被排除或拉黑。健康节点在本次请求内失败后，会自动回退到降权节点；命名会话的绑定若落在降权节点上，下一次选择会迁移到可用节点。
 
 ### 会话路由与粘性
 

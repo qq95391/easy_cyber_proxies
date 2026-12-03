@@ -238,7 +238,8 @@ type PoolConfig struct {
 	// SwitchBudget bounds the total time spent re-selecting nodes before the
 	// caller sees a failure. Default 3s.
 	SwitchBudget time.Duration `yaml:"switch_budget,omitempty"`
-	// DialTimeout bounds one upstream dial. Zero keeps the legacy behaviour.
+	// DialTimeout bounds one upstream dial. Zero derives a cap from the switch
+	// budget (half, at most 2s) so a stalled node still leaves time to reroute.
 	DialTimeout time.Duration `yaml:"dial_timeout,omitempty"`
 	// HealthInterval controls periodic active probing. Default 5m.
 	HealthInterval time.Duration `yaml:"health_interval,omitempty"`
@@ -258,7 +259,8 @@ func (p PoolConfig) SwitchBudgetOrDefault() time.Duration {
 	return p.SwitchBudget
 }
 
-// DialTimeoutOrDefault returns 0 when no per-dial deadline is configured.
+// DialTimeoutOrDefault returns 0 when the per-dial deadline is left to the
+// pool, which derives half of switch_budget (capped at 2s).
 func (p PoolConfig) DialTimeoutOrDefault() time.Duration {
 	if p.DialTimeout <= 0 {
 		return 0

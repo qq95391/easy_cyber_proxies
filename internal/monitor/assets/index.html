@@ -1453,11 +1453,14 @@
 
   <!-- Node detail: reuses the upstream modal theme, no drawer CSS needed -->
   <div class="modal-overlay" id="extNodeModalOverlay">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="extNodeModalTitle" style="max-width: 760px;">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="extNodeModalTitle" style="max-width:760px;width:min(760px,calc(100vw - 32px));">
       <div class="modal-header" id="extNodeModalTitle">节点详情与验证结果</div>
       <div class="modal-body">
         <div class="ext-detail-grid" id="extNodeDetailGrid"></div>
         <div class="form-help" style="margin-top: 12px;" id="extNodeDetailHint"></div>
+        <div class="panel-title" style="margin-top: 18px; font-size: 13px;">严格验证（人工触发）</div>
+        <div class="ext-detail-grid" id="strictQualityGrid"></div>
+        <div class="form-help" style="margin-top: 8px;" id="strictQualityHint"></div>
       </div>
       <div class="modal-footer"><button type="button" class="btn" onclick="closeModal('extNodeModalOverlay')">关闭</button></div>
     </div>
@@ -2624,7 +2627,7 @@
         return (currentRegionFilter === 'all' || (n.region||'other') === currentRegionFilter)
           && (status === 'all' || nodeStatus(n) === status)
           && srcOk && gradeOk
-          && (!query || [n.name,n.tag,n.region,n.country,nodeSrc,v.exit_ip].some(v2 => String(v2 || '').toLowerCase().includes(query)));
+          && (!query || [n.name,n.tag,n.region,n.country,regionLabel(n.region),nodeSrc,v.exit_ip].some(v2 => String(v2 || '').toLowerCase().includes(query)));
       });
       const sort=document.getElementById('nodeSort').value;
       if (sort === 'latency') nodes.sort((a,b) => (nodeStatus(a)==='healthy' ? (a.last_latency_ms>=0 ? a.last_latency_ms : Infinity) : Infinity)-(nodeStatus(b)==='healthy' ? (b.last_latency_ms>=0 ? b.last_latency_ms : Infinity) : Infinity));
@@ -3848,8 +3851,56 @@
         extKV('TLS 版本',v.tls_version),
         extKV('响应体一致',v.body_hash_match==null?'—':(v.body_hash_match?'一致':'不一致'),v.body_hash_match===false?'err':'ok')
       ].join('');
-      document.getElementById('extNodeDetailHint').textContent = v.error ? ('验证错误：'+v.error) : '点击表格行可查看其它节点；操作按钮仍可直接使用。';
+      document.getElementById('extNodeDetailHint').textContent = v.error ? ('验证错误：'+v.error) : '以上为扩展抓取验证结果（非严格验证）。点击表格行可查看其它节点；操作按钮仍可直接使用。';
       showModal('extNodeModalOverlay');
+      loadStrictQualityFor(n);
+    }
+
+    let strictQualityCache = { at: 0, records: [] };
+    async function fetchStrictQuality(force=false){
+      if(!force && Date.now() - strictQualityCache.at < 30000) return strictQualityCache.records;
+      const r = await apiFetch('/api/nodes/quality');
+      const d = await r.json();
+      strictQualityCache = { at: Date.now(), records: d.records || [] };
+      return strictQualityCache.records;
+    }
+    function findStrictQuality(records, n){
+      return records.find(rec => rec && (rec.name === n.name || rec.name === n.tag)) || null;
+    }
+    async function loadStrictQualityFor(n, force=false){
+      const grid = document.getElementById('strictQualityGrid');
+      const hint = document.getElementById('strictQualityHint');
+      if(!grid || !hint || !n) return;
+      grid.innerHTML = '';
+      hint.textContent = '加载严格验证结果…';
+      try{
+        const rec = findStrictQuality(await fetchStrictQuality(force), n);
+        const action = `<button type="button" class="btn btn-sm" onclick="verifyNodeFromDetail('${escapeAttrJs(n.name || n.tag)}')">${rec ? '重新验证' : '严格验证'}</button>`;
+        if(!rec){
+          hint.innerHTML = `未严格验证（仅健康探测）。${action}`;
+          return;
+        }
+        const q = rec.result || {};
+        const grade = q.grade || rec.grade;
+        grid.innerHTML = [
+          extKV('评分', `${grade || '-'} · ${q.score != null ? q.score : (rec.score != null ? rec.score : '—')}`, extGradeClass(grade)),
+          extKV('出口 IP', q.exit_ip), extKV('直连 IP', q.direct_ip),
+          extKV('匿名度', q.anonymity ? extAnonLabel(q.anonymity) : '—'),
+          extKV('地区实测', q.country_code || q.region), extKV('延迟', (q.latency_ms || 0) + ' ms'),
+          extKV('真实性', q.genuine === true ? '通过' : q.genuine === false ? '存疑' : '未判定', q.genuine === false ? 'err' : 'ok'),
+          extKV('MITM', q.mitm_suspected ? '疑似' : '未发现', q.mitm_suspected ? 'err' : 'ok'),
+          extKV('DNS 泄漏', q.dns_leak_risk ? '是' : '否', q.dns_leak_risk ? 'err' : 'ok'),
+          extKV('检查时间', rec.checked_at || q.checked_at)
+        ].join('');
+        hint.innerHTML = `结果持久化于 data/node_quality.json。${action}`;
+      }catch(e){
+        hint.textContent = '读取严格验证结果失败：' + (e.message || e);
+      }
+    }
+    async function verifyNodeFromDetail(name){
+      await verifyNodeQuality(name);
+      const n = allNodesCache.find(x => x.tag === name || x.name === name);
+      if(n) await loadStrictQualityFor(n, true);
     }
 
     function attachExtHandlers(){

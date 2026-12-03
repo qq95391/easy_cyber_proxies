@@ -258,6 +258,32 @@ test('dashboard delete, diagnostics detail and direct warning',async()=>{
  assert.ok(body.includes('未严格验证'),'unverified hint missing');
 });
 
+test('dashboard node detail shows persisted strict verification',async()=>{
+ const f=await fixture();
+ const record={name:'strict-node',score:88,grade:'A',checked_at:'2026-11-30T12:00:00Z',result:{exit_ip:'203.0.113.9',direct_ip:'198.51.100.2',anonymity:'elite',latency_ms:120,genuine:true,mitm_suspected:false,dns_leak_risk:false,score:88,grade:'A',checked_at:'2026-11-30T12:00:00Z'}};
+ let records=[record];
+ f.context.fetch=async path=>{
+  if(path==='/api/nodes/quality') return new Response(JSON.stringify({records}),{headers:{'Content-Type':'application/json'}});
+  return new Response('{}',{headers:{'Content-Type':'application/json'}});
+ };
+ f.run("allNodesCache=[{tag:'t1',name:'strict-node',region:'cn',available:true,initial_check_done:true,last_latency_ms:10,success_count:1,failure_count:0,timeline:[]}]; openExtNodeDetail('t1')");
+ await f.run('loadStrictQualityFor(allNodesCache[0], true)');
+ const grid=f.element('strictQualityGrid').innerHTML;
+ assert.ok(grid.includes('203.0.113.9'),'strict exit IP missing from dashboard detail');
+ assert.ok(grid.includes('A · 88'),'strict score/grade missing');
+ assert.ok(f.element('extNodeDetailHint').textContent.includes('非严格验证'),'extension result must be labelled as non-strict');
+
+ records=[];
+ await f.run('loadStrictQualityFor(allNodesCache[0], true)');
+ assert.ok(f.element('strictQualityHint').innerHTML.includes('未严格验证'),'unverified hint missing');
+ assert.ok(f.element('strictQualityHint').innerHTML.includes('严格验证'),'verify button missing');
+
+ f.run("allNodesCache=[{tag:'u1',name:'Unknown node',region:'other',available:true,initial_check_done:true}]; applyNodeFilters()");
+ f.element('nodeSearch').value='未知';
+ f.run('applyNodeFilters(true)');
+ assert.ok(f.element('nodesTableBody').innerHTML.includes('Unknown node'),'label search must match 未知');
+});
+
 test('diagnostics prefer persisted strict verification over extension results',async()=>{
  const f=await fixture();
  const strict={score:88,grade:'A',exit_ip:'203.0.113.9',direct_ip:'198.51.100.2',region:'JP',latency_ms:120,total_ms:400,speed_bps:1024,anonymity:'elite',dns_leak_risk:false,genuine:true,mitm_suspected:false,checks:{direct_ip:true},checked_at:'2026-11-30T12:00:00Z'};

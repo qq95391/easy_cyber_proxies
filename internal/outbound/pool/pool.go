@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"easy_proxies/internal/config"
+	"easy_proxies/internal/logs"
 	"easy_proxies/internal/metrics"
 	"easy_proxies/internal/monitor"
+	"easy_proxies/internal/reqtrace"
 	"easy_proxies/internal/routing"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -367,6 +369,32 @@ func (p *poolOutbound) initializeMembersLocked() error {
 func (p *poolOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (conn net.Conn, retErr error) {
 	metrics.Default().IncRequest()
 	parentCtx := ctx
+	accessStart := time.Now()
+	var accessNode, accessResult = "", "failed"
+	var accessAttempt int
+	traceUser := traceUserFromCtx(ctx)
+	var traceID uint64
+	var selectTotal, dialTotal, waitTotal float64
+	attempts := make([]reqtrace.Attempt, 0, 2)
+	defer func() {
+		// Capture the returned error, not just dial failures: selection errors
+		// (no available member, empty user pool, budget exceeded) previously left
+		// the access entry with an empty source and no reason at all.
+		errText := ""
+		if retErr != nil {
+			errText = retErr.Error()
+		}
+		logAccess(ctx, network, destination, accessNode, accessResult,
+			accessAttempt, errText, traceMS(accessStart))
+		if traceID == 0 {
+			reqtrace.Default().Add(reqtrace.Record{
+				User: traceUser, Target: destination.String(), Network: network,
+				Node: accessNode, Result: "failed", Error: logs.SanitizeError(errText),
+				Attempts: attempts, SelectMS: selectTotal, DialMS: dialTotal, WaitMS: waitTotal,
+				FirstByteMS: -1, TotalMS: traceMS(accessStart),
+			})
+		}
+	}()
 	// The switch budget bounds the whole failover loop. All re-selections must
 	// finish before the caller can observe an error.
 	if budget := p.options.SwitchBudget; budget > 0 {
@@ -398,17 +426,6 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 	var rerouteReason string
 	var waitTicks int
 	switchStart := time.Now()
-	accessStart := time.Now()
-	var accessNode, accessResult = "", "failed"
-	var accessAttempt int
-	defer func() {
-		errText := ""
-		if retErr != nil {
-			errText = retErr.Error()
-		}
-		logAccess(ctx, network, destination, accessNode, accessResult,
-			accessAttempt, errText, float64(time.Since(accessStart).Microseconds())/1000)
-	}()
 	pinned := binding.NodeID
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -416,36 +433,56 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 			metrics.Default().IncRerouteExhausted()
 			return nil, err
 		}
+		selectStart := time.Now()
 		var member *memberState
 		if lease != nil {
 			member, err = p.pickMemberForSession(network, tried, pinned, baseUser)
 		} else {
 			member, err = p.pickMemberFiltered(network, tried, stickyKey, baseUser)
 		}
+		selectMS := traceMS(selectStart)
+		selectTotal += selectMS
 		if err != nil {
 			// The user pool is exhausted and its fallback policy is "direct":
 			// bypass every node instead of reporting the pool as unreachable.
 			if errors.Is(err, errPoolDirectFallback) {
+				dialStart := time.Now()
 				conn, dialErr := p.dialDirect(ctx, network, destination)
+				dialMS := traceMS(dialStart)
+				dialTotal += dialMS
+				attempts = append(attempts, reqtrace.Attempt{Node: directNodeTag, SelectMS: selectMS, DialMS: dialMS, Result: "ok"})
 				if dialErr != nil {
+					attempts[len(attempts)-1].Result = "failed"
+					attempts[len(attempts)-1].Error = logs.SanitizeError(dialErr.Error())
 					accessNode, accessResult, accessAttempt = directNodeTag, "failed", attempt
 					metrics.Default().IncClientVisibleFailure()
 					return nil, fmt.Errorf("direct fallback failed: %w", dialErr)
 				}
 				accessNode, accessResult, accessAttempt = directNodeTag, "ok", attempt
-				return conn, nil
+				traceID = reqtrace.Default().Add(reqtrace.Record{
+					User: traceUser, Target: destination.String(), Network: network,
+					Node: directNodeTag, Result: "ok", Direct: true, Attempts: attempts,
+					SelectMS: selectTotal, DialMS: dialTotal, WaitMS: waitTotal,
+					FirstByteMS: -1, TotalMS: traceMS(accessStart),
+				})
+				return p.wrapDirectConn(conn, traceID, accessStart), nil
 			}
 			// All nodes are temporarily unavailable. Wait inside the switch
 			// budget for a cooldown to expire or a half-open probe to recover a
 			// node, rather than failing the caller immediately.
-			if waitTicks < maxQueueWaitTicks && waitForRecoverableNode(ctx) {
-				if waitTicks == 0 {
-					metrics.Default().IncDegrade("queue")
+			if waitTicks < maxQueueWaitTicks {
+				waitStart := time.Now()
+				recovered := waitForRecoverableNode(ctx)
+				waitTotal += traceMS(waitStart)
+				if recovered {
+					if waitTicks == 0 {
+						metrics.Default().IncDegrade("queue")
+					}
+					waitTicks++
+					metrics.Default().SetQueueDepth(waitTicks)
+					attempt--
+					continue
 				}
-				waitTicks++
-				metrics.Default().SetQueueDepth(waitTicks)
-				attempt--
-				continue
 			}
 			metrics.Default().SetQueueDepth(0)
 			metrics.Default().IncClientVisibleFailure()
@@ -459,7 +496,10 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 		// Re-selecting the same node (single-member pools) is not a reroute.
 		isReroute := attempt > 1 && prevTag != "" && member.tag != prevTag
 		p.incActive(member)
+		dialStart := time.Now()
 		conn, dialErr := p.dialMember(ctx, member, network, destination)
+		dialMS := traceMS(dialStart)
+		dialTotal += dialMS
 		if isBreakerRejection(dialErr) {
 			// An open breaker is not an upstream failure: skip the node and
 			// spend the remaining attempts on other members.
@@ -469,7 +509,10 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 			}
 			continue
 		}
+		attempts = append(attempts, reqtrace.Attempt{Node: member.tag, SelectMS: selectMS, DialMS: dialMS, Result: "ok"})
 		if dialErr != nil {
+			attempts[len(attempts)-1].Result = "failed"
+			attempts[len(attempts)-1].Error = logs.SanitizeError(dialErr.Error())
 			p.decActive(member)
 			accessNode, accessAttempt = member.tag, attempt
 			// Only a caller cancellation proves nothing about the upstream. A
@@ -532,7 +575,13 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 			}
 			lease.Bind(p.memberIdentity(member), member.tag, meta.Name, reason)
 		}
-		return p.wrapConn(conn, member), nil
+		traceID = reqtrace.Default().Add(reqtrace.Record{
+			User: traceUser, Target: destination.String(), Network: network,
+			Node: member.tag, Result: "ok", Attempts: attempts,
+			SelectMS: selectTotal, DialMS: dialTotal, WaitMS: waitTotal,
+			FirstByteMS: -1, TotalMS: traceMS(accessStart),
+		})
+		return p.wrapConn(conn, member, traceID, accessStart), nil
 	}
 	metrics.Default().IncClientVisibleFailure()
 	metrics.Default().IncRerouteExhausted()
@@ -1183,10 +1232,26 @@ func (p *poolOutbound) recordSuccess(member *memberState) {
 	}
 }
 
-func (p *poolOutbound) wrapConn(conn net.Conn, member *memberState) net.Conn {
-	return &trackedConn{Conn: conn, release: func() {
+func (p *poolOutbound) wrapConn(conn net.Conn, member *memberState, traceID uint64, started time.Time) net.Conn {
+	return &trackedConn{Conn: conn, traceID: traceID, traceAt: started, release: func() {
 		p.decActive(member)
 	}}
+}
+
+// wrapDirectConn traces the direct fallback, which owns no pool member.
+func (p *poolOutbound) wrapDirectConn(conn net.Conn, traceID uint64, started time.Time) net.Conn {
+	return &trackedConn{Conn: conn, traceID: traceID, traceAt: started}
+}
+
+func traceMS(start time.Time) float64 {
+	return float64(time.Since(start).Microseconds()) / 1000
+}
+
+func traceUserFromCtx(ctx context.Context) string {
+	if md := adapter.ContextFrom(ctx); md != nil {
+		return md.User
+	}
+	return ""
 }
 
 func (p *poolOutbound) wrapPacketConn(conn net.PacketConn, member *memberState) net.PacketConn {
@@ -1382,11 +1447,27 @@ type trackedConn struct {
 	net.Conn
 	once    sync.Once
 	release func()
+	traceID uint64
+	traceAt time.Time
+	sawByte atomic.Bool
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.traceID > 0 && !c.sawByte.Swap(true) {
+		reqtrace.Default().MarkFirstByte(c.traceID, traceMS(c.traceAt))
+	}
+	return n, err
 }
 
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.release)
+	if c.release != nil {
+		c.once.Do(c.release)
+	}
+	if c.traceID > 0 && !c.sawByte.Load() {
+		reqtrace.Default().Close(c.traceID, traceMS(c.traceAt))
+	}
 	return err
 }
 

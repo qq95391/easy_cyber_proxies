@@ -339,6 +339,14 @@
     input:focus { border-color: var(--primary); }
     
     .region-filters { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    .req-bar { display:flex; height:8px; border-radius:4px; overflow:hidden; background:var(--bg-input); min-width:140px; }
+    .req-seg { height:100%; min-width:1px; }
+    .req-sel { background:#3b82f6; }
+    .req-dial { background:#10b981; }
+    .req-wait { background:#f59e0b; }
+    .req-first { background:#8b5cf6; }
+    .req-other { background:#6b7280; }
+    .req-legend { font-size:11px; color:var(--text-muted); margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .region-btn { padding: 4px 10px; border-radius: 4px; background: var(--bg-input); border: 1px solid var(--border); color: var(--text-muted); cursor: pointer; font-size: 12px; }
     .region-btn.active { background: rgba(59,130,246,0.1); border-color: var(--primary); color: var(--primary); }
 
@@ -826,6 +834,32 @@
           </div>
         </div>
 
+        <!-- 最近请求耗时：路由选择 / 代理拨号 / 排队 / 首字节 -->
+        <div class="panel" style="margin-top: 16px;">
+          <div class="panel-header">
+            <div class="panel-title">最近请求耗时</div>
+            <span class="form-help">路由 / 代理 / 排队 / 首字节（2s 刷新）</span>
+          </div>
+          <div class="table-container">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">用户</th>
+                  <th scope="col">目标</th>
+                  <th scope="col">节点</th>
+                  <th scope="col">结果</th>
+                  <th scope="col">尝试</th>
+                  <th scope="col">总耗时</th>
+                  <th scope="col">耗时分布</th>
+                </tr>
+              </thead>
+              <tbody id="requestTimingsBody"></tbody>
+            </table>
+            <div id="requestTimingsEmpty" class="empty-message" hidden>暂无请求记录。</div>
+          </div>
+        </div>
+
         <!-- 节点来源健康：与节点监控列表同页，因为来源直接产生这些节点 -->
         <div class="panel" style="margin-top: 16px;" data-ext-config="health">
           <div class="panel-header">
@@ -1146,7 +1180,7 @@
               </div>
               <div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));padding:16px;border-top:1px solid var(--border)">
                 <div class="form-group"><label for="settingPoolSwitchBudget">切换总预算</label><input type="text" id="settingPoolSwitchBudget" class="setting-input" placeholder="3s" /><span class="form-help">一次请求内所有改道的时限</span></div>
-                <div class="form-group"><label for="settingPoolDialTimeout">单次拨号超时</label><input type="text" id="settingPoolDialTimeout" class="setting-input" placeholder="留空 / 0s = 不启用" /></div>
+                <div class="form-group"><label for="settingPoolDialTimeout">单次拨号超时</label><input type="text" id="settingPoolDialTimeout" class="setting-input" placeholder="留空 / 0s = 自动" /><span class="form-help">留空或 0s 时自动取切换总预算的一半，最多 2s</span></div>
                 <div class="form-group"><label for="settingPoolHealthInterval">健康探测周期</label><input type="text" id="settingPoolHealthInterval" class="setting-input" placeholder="5m" /></div>
                 <div class="form-group"><label for="settingPoolFallback">全不可用兜底</label><select id="settingPoolFallback" class="setting-input" onchange="syncFallbackWarning()"><option value="none">不回落</option><option value="default_pool">回落默认池</option><option value="direct">直连</option></select><span id="poolFallbackWarning" class="form-help" style="color:var(--error)" hidden>直连会绕过代理并使用真实出口 IP，仅在无可用节点时作为兜底。</span></div>
                 <div class="checkbox-row"><input type="checkbox" id="settingPoolCircuitEnabled" checked /><label for="settingPoolCircuitEnabled">启用节点三态熔断（Closed / Open / HalfOpen）</label></div>
@@ -1551,7 +1585,7 @@
 
     function invalidateAuth() {
       authReady = false; authEpoch++;
-      clearGeneratedLink(); stopAutoRefresh(); stopLogPolling(); stopTrafficSSE();
+      clearGeneratedLink(); stopAutoRefresh(); stopLogPolling(); stopTrafficSSE(); stopRequestTimingsPolling();
       for (const controller of activeRequests) controller.abort();
       activeRequests.clear();
     }
@@ -1797,6 +1831,64 @@
         const error=document.getElementById('globalError');
         error.textContent=e.message+'。已保留上次数据，请刷新重试。'; error.hidden=false;
       } finally { refreshingNodes=false; }
+    }
+
+    // ── 最近请求耗时（路由 / 代理 / 排队 / 首字节） ─────────────────
+    let requestTimingsInterval=null, requestTimingsLoading=false;
+    const REQ_SEG_CLASS={sel:'req-sel',dial:'req-dial',wait:'req-wait',first:'req-first',other:'req-other'};
+    function fmtReqMS(v){
+      if(v==null||v<0) return '—';
+      return v>=1000 ? (v/1000).toFixed(2)+'s' : Math.round(v)+'ms';
+    }
+    function renderRequestTimings(records){
+      const body=document.getElementById('requestTimingsBody'), empty=document.getElementById('requestTimingsEmpty');
+      if(!body) return;
+      if(empty) empty.hidden=records.length>0;
+      body.innerHTML=records.map(r=>{
+        const select=Math.max(0,r.select_ms||0), dial=Math.max(0,r.dial_ms||0), wait=Math.max(0,r.wait_ms||0);
+        const setup=select+dial+wait;
+        const total=Math.max(r.total_ms||0, setup, 0.001);
+        const fb=typeof r.first_byte_ms==='number'?r.first_byte_ms:-1;
+        const first=fb>=0?Math.max(0,fb-setup):0;
+        const other=Math.max(0,total-setup-first);
+        const segs=[['sel',select],['dial',dial],['wait',wait],['first',first],['other',other]];
+        const bar=segs.filter(([,v])=>v>0).map(([k,v])=>`<span class="req-seg ${REQ_SEG_CLASS[k]}" style="width:${(v/total*100).toFixed(2)}%"></span>`).join('');
+        const legend=`路由 ${fmtReqMS(select)} · 代理 ${fmtReqMS(dial)} · 排队 ${fmtReqMS(wait)} · 首字节 ${fb>=0?fmtReqMS(first):(r.result==='failed'?'—':'等待')}`;
+        const attempts=(r.attempts||[]).map(a=>`${a.node||'?'} 选择 ${fmtReqMS(a.select_ms)} / 拨号 ${fmtReqMS(a.dial_ms)} ${a.result}`).join('；');
+        const state=r.result==='failed'?'失败':(r.result==='closed'?'未收发':(fb<0?'等待首字节':'成功'));
+        const badge=r.result==='failed'?'badge-error':(fb<0?'badge-offline':'badge-healthy');
+        const when=r.at?new Date(r.at).toLocaleTimeString('zh-CN',{hour12:false}):'';
+        return `<tr title="${escapeHtml(attempts||r.error||'')}">
+          <td class="tt-mono">${escapeHtml(when)}</td>
+          <td class="cell-trunc">${escapeHtml(r.user||'-')}</td>
+          <td class="cell-trunc" title="${escapeHtml(r.target||'')}">${escapeHtml(r.target||'')}</td>
+          <td class="cell-trunc">${escapeHtml(r.node||'-')}</td>
+          <td><span class="badge ${badge}" title="${escapeHtml(r.error||'')}">${state}</span></td>
+          <td class="tt-mono">${(r.attempts||[]).length}</td>
+          <td class="tt-mono">${fmtReqMS(total)}</td>
+          <td><div class="req-bar" title="${escapeHtml(legend)}">${bar}</div><div class="req-legend">${escapeHtml(legend)}</div></td>
+        </tr>`;
+      }).join('');
+    }
+    async function loadRequestTimings(){
+      if(requestTimingsLoading||!authReady||document.hidden) return;
+      if(!document.getElementById('dashboardTab').classList.contains('active')) return;
+      requestTimingsLoading=true;
+      const epoch=authEpoch;
+      try{
+        const data=await requestJSON('/api/requests/timings?limit=60');
+        if(epoch!==authEpoch||!authReady) return;
+        renderRequestTimings(data.records||[]);
+      }catch(_){ /* the latency panel must never break the dashboard */ }
+      finally{ requestTimingsLoading=false; }
+    }
+    function startRequestTimingsPolling(){
+      if(!authReady||document.hidden||requestTimingsInterval) return;
+      loadRequestTimings();
+      requestTimingsInterval=setInterval(loadRequestTimings,2000);
+    }
+    function stopRequestTimingsPolling(){
+      if(requestTimingsInterval){ clearInterval(requestTimingsInterval); requestTimingsInterval=null; }
     }
 
     // updateSweepProgress reflects the backend initial/periodic health-check
@@ -2594,6 +2686,7 @@
       if (trafficWanted()) connectTrafficSSE(); else stopTrafficSSE();
       if (metricsWanted()) connectMetricsSSE(); else stopMetricsSSE();
       if (authReady && !document.hidden && document.getElementById('logsTab').classList.contains('active')) startLogPolling(); else stopLogPolling();
+      if (authReady && !document.hidden && document.getElementById('dashboardTab').classList.contains('active')) startRequestTimingsPolling(); else stopRequestTimingsPolling();
     }
     document.addEventListener('visibilitychange', () => {
       syncLiveResources();
@@ -2602,7 +2695,7 @@
         if (document.getElementById('sessionsTab').classList.contains('active')) loadProxySessions();
       }
     });
-    window.addEventListener('pagehide', () => { stopAutoRefresh(); stopLogPolling(); stopTrafficSSE(); stopMetricsSSE(); for(const controller of activeRequests) controller.abort(); });
+    window.addEventListener('pagehide', () => { stopAutoRefresh(); stopLogPolling(); stopRequestTimingsPolling(); stopTrafficSSE(); stopMetricsSSE(); for(const controller of activeRequests) controller.abort(); });
     window.addEventListener('pageshow', () => { if(authReady) { if(isAutoRefresh) startAutoRefresh(); syncLiveResources(); } });
 
     function nodeStatus(n) {
@@ -4285,7 +4378,7 @@
     }
 
     // Init App
-    checkAuth().then(ok => { if(ok) { attachExtHandlers(); refresh(); loadExtStatus(); startAutoRefresh(); } });
+    checkAuth().then(ok => { if(ok) { attachExtHandlers(); refresh(); loadExtStatus(); startAutoRefresh(); syncLiveResources(); } });
 
     // Fetch GitHub stars
     fetch('https://api.github.com/repos/jasonwong1991/easy_proxies')

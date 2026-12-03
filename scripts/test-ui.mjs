@@ -329,6 +329,21 @@ test('region buckets and filters cover CN, overseas and unknown',async()=>{
  }
 });
 
+test('dashboard request timings panel renders phase breakdown',async()=>{
+ const f=await fixture();
+ const records=[{id:2,at:'2026-12-03T10:00:00Z',user:'alice',target:'example.test:443',node:'node-1',result:'ok',attempts:[{node:'node-1',select_ms:2,dial_ms:120,result:'ok'}],select_ms:2,dial_ms:120,wait_ms:0,first_byte_ms:340,total_ms:340}];
+ f.context.fetch=async path=>new Response(JSON.stringify(path.includes('/api/requests/timings')?{records}:{nodes:[]}),{headers:{'Content-Type':'application/json'}});
+ f.element('dashboardTab').classList.add('active');
+ await f.run('loadRequestTimings()');
+ const body=f.element('requestTimingsBody').innerHTML;
+ assert.ok(html.includes('id="requestTimingsBody"'),'timings panel missing');
+ assert.ok(body.includes('340ms'),'total must be rendered');
+ assert.ok(body.includes('路由 2ms'),'select phase missing');
+ assert.ok(body.includes('代理 120ms'),'dial phase missing');
+ assert.ok(body.includes('req-seg'),'stacked bar missing');
+ assert.ok(body.includes('成功'),'result badge missing');
+});
+
 test('geoip region DNS settings feed the core-change snapshot',async()=>{
  const f=await fixture();
  for (const id of ['settingGeoIPDNSServer','settingGeoIPDNSPort','settingGeoIPDNSFallback']) {

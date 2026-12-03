@@ -155,6 +155,7 @@ func NewServer(cfg Config, mgr *Manager, logger *log.Logger) *Server {
 	mux.HandleFunc("/api/nodes/config", s.withAuth(s.handleConfigNodes))
 	mux.HandleFunc("/api/nodes/config/", s.withAuth(s.handleConfigNodeItem))
 	mux.HandleFunc("/api/nodes/quality", s.withAuth(s.handleNodeQuality))
+	mux.HandleFunc("/api/requests/timings", s.withAuth(s.handleRequestTimings))
 	mux.HandleFunc("/api/nodes/verify", s.withAuth(s.handleVerifyNodes))
 	mux.HandleFunc("/api/nodes/preview", s.withAuth(s.handleNodePreview))
 	mux.HandleFunc("/api/nodes/config/batch", s.withAuth(s.handleNodeBatch))

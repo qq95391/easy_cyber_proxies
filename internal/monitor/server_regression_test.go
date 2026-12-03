@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"easy_proxies/internal/config"
+	"easy_proxies/internal/reqtrace"
 	"gopkg.in/yaml.v3"
 )
 
@@ -185,6 +186,36 @@ func TestSettingsGeoIPDNSRoundTrip(t *testing.T) {
 	}
 	if w := proxyAPIRequest(t, s, http.MethodPut, "/api/settings", `{"geoip":{"dns_server":"dns.google"}}`); w.Code != 400 {
 		t.Fatalf("non-IP dns server accepted: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestRequestTimingsAPI(t *testing.T) {
+	reqtrace.Default().Reset()
+	t.Cleanup(func() { reqtrace.Default().Reset() })
+	reqtrace.Default().Add(reqtrace.Record{
+		User: "alice", Target: "example.test:443", Network: "tcp", Node: "node-1",
+		Result: "ok", SelectMS: 1.5, DialMS: 90, FirstByteMS: 210, TotalMS: 210,
+		Attempts: []reqtrace.Attempt{{Node: "node-1", SelectMS: 1.5, DialMS: 90, Result: "ok"}},
+	})
+
+	cfg, _ := loadProxySettingsFixture(t)
+	s, _ := newProxySessionTestServer(t, cfg)
+	w := proxyAPIRequest(t, s, http.MethodGet, "/api/requests/timings?limit=10", "")
+	if w.Code != 200 {
+		t.Fatalf("timings status = %d: %s", w.Code, w.Body)
+	}
+	var payload struct {
+		Records []reqtrace.Record `json:"records"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode: %v (%s)", err, w.Body)
+	}
+	if len(payload.Records) != 1 {
+		t.Fatalf("records = %d, want 1", len(payload.Records))
+	}
+	rec := payload.Records[0]
+	if rec.Node != "node-1" || rec.FirstByteMS != 210 || len(rec.Attempts) != 1 {
+		t.Fatalf("timings payload wrong: %+v", rec)
 	}
 }
 
